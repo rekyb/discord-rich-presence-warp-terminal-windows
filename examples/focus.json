@@ -1,0 +1,21 @@
+{
+  "rules": [
+    {
+      "name": "Company Work",
+      "match": ["~/work/*", "D:/company/*"],
+      "details": "Focus • Company",
+      "state": "In {cwd_short} • git:{branch}",
+      "large_image": "warp",
+      "small_image": "powershell",
+      "buttons": [{ "label": "Docs", "url": "https://intranet.example.com" }],
+      "reset_timer_on_enter": true
+    },
+    {
+      "name": "Default for projects",
+      "match": ["C:/projects/*", "~/source/repos/*"],
+      "details": "Focus • Dev",
+      "state": "{cwd_short} • git:{branch}",
+      "large_image": "warp"
+    }
+  ]
+}
