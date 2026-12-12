@@ -5,7 +5,7 @@ Show your **Warp Terminal** activity on Discord with custom text, icons, buttons
 > Windows port of [NSTTivana/Discord-Rich-Presence-Warp-Terminal-macOS](https://github.com/NSTTivana/Discord-Rich-Presence-Warp-Terminal-macOS). Not affiliated with Warp or Discord.
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="Discord Rich Presence — Warp Terminal on Windows" width="334">
+  <img src="docs/screenshot.png" alt="Discord Rich Presence — Warp Terminal on Windows" width="338">
 </p>
 
 ## Features
@@ -46,7 +46,7 @@ To try it in the foreground first:
 1. [Discord Developer Portal](https://discord.com/developers/applications) → **New Application**. The name you give it is what Discord shows after "Playing", so "Warp" works well.
 2. Copy the **Application ID**
 3. **Rich Presence → Art Assets**, upload with these keys (lowercase, extension stripped):
-   * `warp`: large icon (512×512 or 1024×1024 PNG; `icon/warp.png` is included)
+   * `warp`: large icon (PNG or JPEG, at least 512×512 recommended; `icon/warp.jpeg` is included)
    * `powershell`: small icon for PowerShell / pwsh
    * `bash`, `zsh`, `fish`: small shell icons (`icon/bash.png`, `icon/zsh.png` included)
 
