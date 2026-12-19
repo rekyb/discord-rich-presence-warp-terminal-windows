@@ -21,6 +21,21 @@ begin
   Result := (Length(S) >= 3) and (Ord(S[1]) = $EF) and (Ord(S[2]) = $BB) and (Ord(S[3]) = $BF);
 end;
 
+// True when S holds nothing but an optional UTF-8 BOM and whitespace (spaces, tabs, CR, LF).
+function IsBlankContent(const S: AnsiString): Boolean;
+var
+  I, Start: Integer;
+begin
+  Result := True;
+  if HasUtf8Bom(S) then Start := 4 else Start := 1;
+  for I := Start to Length(S) do
+    if not ((Ord(S[I]) = 32) or (Ord(S[I]) = 9) or (Ord(S[I]) = 13) or (Ord(S[I]) = 10)) then
+    begin
+      Result := False;
+      Exit;
+    end;
+end;
+
 // UTF-16 files (BOM FF FE or FE FF) can't be edited byte-wise; callers leave them alone.
 function HasUtf16Bom(const S: AnsiString): Boolean;
 begin
@@ -75,17 +90,24 @@ begin
 end;
 
 // Copies Content into Kept without the marked lines. With OnlyScript set, only marked lines
-// that dot-source that script are dropped. Returns how many lines were dropped.
+// that dot-source that script are dropped. A UTF-8 BOM always stays, even when the first line
+// goes. Returns how many lines were dropped.
 function DropMarkedLines(const Content: AnsiString; const OnlyScript: String; var Kept: AnsiString): Integer;
 var
   Line: AnsiString;
-  I: Integer;
+  I, Start: Integer;
   Last: Boolean;
 begin
   Result := 0;
   Kept := '';
   Line := '';
-  for I := 1 to Length(Content) do
+  Start := 1;
+  if HasUtf8Bom(Content) then
+  begin
+    Kept := Utf8Bom;
+    Start := 4;
+  end;
+  for I := Start to Length(Content) do
   begin
     Line := Line + Content[I];
     Last := I = Length(Content);
@@ -152,7 +174,8 @@ end;
 
 // Removes the marked lines that dot-source HookScript from FileName. Other marked lines (such as
 // install.ps1's line pointing at a repo checkout) stay. A file with nothing to remove, and any
-// UTF-16 file (HookSkippedUtf16), is left untouched.
+// UTF-16 file (HookSkippedUtf16), is left untouched. A file left with nothing but a BOM and
+// whitespace is deleted, since the installer most likely created it; its folder stays.
 function RemoveHookFromFile(const FileName, HookScript: String): Integer;
 var
   Content, Kept: AnsiString;
@@ -169,7 +192,57 @@ begin
     Result := HookSkippedUtf16;
     Exit;
   end;
-  if DropMarkedLines(Content, HookScript, Kept) > 0 then
-    if not SaveStringToFile(FileName, Kept, False) then
+  if DropMarkedLines(Content, HookScript, Kept) = 0 then Exit;
+  if IsBlankContent(Kept) then
+  begin
+    if not DeleteFile(FileName) then
       Result := HookFailed;
+  end
+  else if not SaveStringToFile(FileName, Kept, False) then
+    Result := HookFailed;
+end;
+
+// The execution policy that one Group Policy key sets, or '' when it sets none. Enable is the
+// EnableScripts value as text ('' when absent): 0 turns scripts off, 1 applies Policy.
+function GpoPsPolicy(const Enable, Policy: String): String;
+begin
+  Result := '';
+  if Enable = '0' then
+    Result := 'Restricted'
+  else if (Enable = '1') and (Policy <> '') then
+    Result := Policy;
+end;
+
+// Windows PowerShell's effective execution policy for new sessions, from registry values in the
+// order PowerShell applies them: machine Group Policy, user Group Policy, CurrentUser, then
+// LocalMachine ('' for an absent value). Undefined passes on to the next scope; nothing set,
+// or Default, means Restricted, the default on client Windows. Pure, so the tests can feed it.
+function EffectivePsPolicy(const MachineGpoEnable, MachineGpoPolicy, UserGpoEnable, UserGpoPolicy,
+  UserPolicy, MachinePolicy: String): String;
+var
+  Scopes: TArrayOfString;
+  I: Integer;
+begin
+  SetArrayLength(Scopes, 4);
+  Scopes[0] := GpoPsPolicy(MachineGpoEnable, MachineGpoPolicy);
+  Scopes[1] := GpoPsPolicy(UserGpoEnable, UserGpoPolicy);
+  Scopes[2] := UserPolicy;
+  Scopes[3] := MachinePolicy;
+  Result := 'Restricted';
+  for I := 0 to 3 do
+    if (Trim(Scopes[I]) <> '') and (CompareText(Trim(Scopes[I]), 'Undefined') <> 0) then
+    begin
+      Result := Trim(Scopes[I]);
+      if CompareText(Result, 'Default') = 0 then
+        Result := 'Restricted';
+      Exit;
+    end;
+end;
+
+// True when the policy lets an unsigned local profile script run. Restricted, AllSigned and
+// anything unknown don't, so the profile is left alone rather than made to show an error.
+function PsPolicyRunsProfiles(const Policy: String): Boolean;
+begin
+  Result := (CompareText(Policy, 'RemoteSigned') = 0) or (CompareText(Policy, 'Unrestricted') = 0) or
+    (CompareText(Policy, 'Bypass') = 0);
 end;

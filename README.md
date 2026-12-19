@@ -26,6 +26,7 @@ Requires 64-bit Windows 10 or 11 and the Discord desktop app.
    * **Options** (both checked by default):
      * **Start at login**: puts a shortcut in your Startup folder.
      * **Add the PowerShell hook**: adds the status hook to your Windows PowerShell and PowerShell 7 profiles. Profiles saved as UTF-16 are left alone, and the wizard tells you the line to add yourself.
+       If Windows PowerShell's execution policy blocks profile scripts (`Restricted`, the default, or `AllSigned`), setup leaves that profile alone and doesn't change the policy; it shows you `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` and the line to add afterwards.
    * **Discord Application ID** (optional): leave it empty to use the built-in one.
    * Then it installs, and at the end offers to **Launch** the app.
 3. Open a new Warp tab.
@@ -43,7 +44,7 @@ Get-Content .\WarpDiscordPresence-Setup-x.y.z.exe.sha256
 
 **Your own Application ID:** enter it on the wizard's ID page (re-run setup to change it later), or pass `--client-id` or set `DISCORD_CLIENT_ID`. Your own application needs the art assets uploaded, see [Create a Discord application](#create-a-discord-application--upload-assets).
 
-**Uninstall:** Settings → Apps → Installed apps → Warp Discord Presence. Your settings in `%APPDATA%\warp_rpc` are kept; delete that folder to remove them too.
+**Uninstall:** Settings → Apps → Installed apps → Warp Discord Presence. Your settings in `%APPDATA%\warp_rpc` and the log and status file in `%LOCALAPPDATA%\warp_rpc` are kept; delete those folders to remove them too.
 
 **Git Bash and WSL hooks** are still set up by hand, see [Shell hooks](#shell-hooks); their scripts are in `%LOCALAPPDATA%\Programs\Warp Discord Presence\shell\`.
 

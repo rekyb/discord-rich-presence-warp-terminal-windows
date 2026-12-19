@@ -14,13 +14,49 @@ OutputBaseFilename=test-profilehook
 #include "profilehook.iss"
 #include "shortcut.iss"
 
+// Splits "a|b|c" into Fields (empty fields kept).
+procedure SplitBars(S: String; var Fields: TArrayOfString);
+var
+  P, N: Integer;
+begin
+  N := 0;
+  repeat
+    SetArrayLength(Fields, N + 1);
+    P := Pos('|', S);
+    if P = 0 then
+      Fields[N] := S
+    else
+    begin
+      Fields[N] := Copy(S, 1, P - 1);
+      Delete(S, 1, P);
+    end;
+    N := N + 1;
+  until P = 0;
+end;
+
 procedure RunCase(Dir: String; const Name: String);
 var
-  Path, Hook, Script, Id: String;
+  Path, Hook, Script, Id, Policy, Outcome: String;
+  Raw: AnsiString;
   Code: Integer;
-  Paths: TArrayOfString;
+  Paths, F: TArrayOfString;
 begin
   Dir := AddBackslash(Dir);
+  // policy-*: <name>.in holds the six registry values for EffectivePsPolicy, separated by "|".
+  if Copy(Name, 1, 7) = 'policy-' then
+  begin
+    if LoadStringFromFile(Dir + Name + '.in', Raw) then
+    begin
+      SplitBars(Raw, F);
+      if GetArrayLength(F) = 6 then
+      begin
+        Policy := EffectivePsPolicy(F[0], F[1], F[2], F[3], F[4], F[5]);
+        if PsPolicyRunsProfiles(Policy) then Outcome := 'run' else Outcome := 'skip';
+        SaveStringToFile(Dir + Name + '.out', Policy + '|' + Outcome, False);
+      end;
+    end;
+    Exit;
+  end;
   if Copy(Name, 1, 7) = 'lnkdel-' then
   begin
     if DeleteShortcutIfTarget(Dir + Name + '.lnk', Dir + 'OWN.exe') then

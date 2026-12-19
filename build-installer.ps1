@@ -58,7 +58,10 @@ try {
 
     New-Item -ItemType Directory -Force $dist | Out-Null
     Write-Host "Compiling the installer with $iscc ..."
-    & $iscc "/DAppVersion=$version" "/O$dist" (Join-Path $repo 'installer\warp-rpc.iss')
+    # Without a built-in ID the wizard asks for one and won't go on without it
+    $isccArgs = @("/DAppVersion=$version", "/O$dist")
+    if ($env:WARP_RPC_CLIENT_ID) { $isccArgs += '/DHasBuiltinId=1' }
+    & $iscc @isccArgs (Join-Path $repo 'installer\warp-rpc.iss')
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed (exit code $LASTEXITCODE)." }
 } finally {
     Pop-Location

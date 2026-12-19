@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Tests the installer's profile hook and shortcut code (profilehook.iss, shortcut.iss) on throwaway files.
+  Tests the installer's profile hook, execution policy and shortcut code (profilehook.iss, shortcut.iss) on throwaway files.
 .DESCRIPTION
   Compiles test-profilehook.iss, runs it against files in a temp folder and compares the
   results byte for byte. The real PowerShell profiles and Startup shortcut are never read or written.
@@ -63,14 +63,42 @@ $table = [ordered]@{
     'remove-last-no-eol'       = @((ConvertTo-Utf8 "a`n$H"), (ConvertTo-Utf8 "a`n"))
     'remove-gbk'               = @((Join-Bytes (ConvertTo-Gbk "$zh$crlf") (ConvertTo-Utf8 "$H$crlf")), (ConvertTo-Gbk "$zh$crlf"))
     'remove-utf16le'           = @($u16le, $u16le)
+    # A file left with only a BOM and whitespace is deleted; one with nothing to remove stays.
+    'remove-only-hook'         = @((ConvertTo-Utf8 "$H$crlf"), $null)
+    'remove-bom-only'          = @((Join-Bytes $bom (ConvertTo-Utf8 "$H$crlf")), $null)
+    'remove-bom-blank'         = @((Join-Bytes $bom (ConvertTo-Utf8 "$crlf$H$crlf  `t$crlf")), $null)
+    'remove-empty-nothing'     = @((ConvertTo-Utf8 ''), (ConvertTo-Utf8 ''))
+    'remove-first-line-bom'    = @((Join-Bytes $bom (ConvertTo-Utf8 "$H$crlf$R$crlf")), (Join-Bytes $bom (ConvertTo-Utf8 "$R$crlf")))
+    'add-first-line-bom'       = @((Join-Bytes $bom (ConvertTo-Utf8 "$R$crlf$zh$crlf")), (Join-Bytes $bom (ConvertTo-Utf8 "$zh$crlf$H$crlf")))
 }
 # Files that must keep their modification time, and cases that must report "skipped (UTF-16)"
-$untouched = 'add-utf16le', 'add-utf16be', 'remove-repo-only', 'remove-none', 'remove-utf16le'
+$untouched = 'add-utf16le', 'add-utf16be', 'remove-repo-only', 'remove-none', 'remove-utf16le', 'remove-empty-nothing'
 $wantSkipped = 'add-utf16le', 'add-utf16be', 'remove-utf16le'
 
 # Shortcut cases. lnkdel-*: deleted only when the target is $work\OWN.exe (any case).
 # lnkid-*: the --client-id parsed from the shortcut's arguments (dummy IDs).
 $lnkDel = [ordered]@{ 'lnkdel-own' = @('own.exe', $true); 'lnkdel-other' = @('other.exe', $false) }
+
+# Execution policy cases: registry values in EffectivePsPolicy's order ('' = absent):
+# machine GPO EnableScripts, machine GPO policy, user GPO EnableScripts, user GPO policy,
+# CurrentUser policy, LocalMachine policy. Expected: "<effective policy>|run" or "|skip".
+$policy = [ordered]@{
+    'policy-none'              = @(@('', '', '', '', '', ''), 'Restricted|skip')
+    'policy-user-remotesigned' = @(@('', '', '', '', 'RemoteSigned', ''), 'RemoteSigned|run')
+    'policy-machine-only'      = @(@('', '', '', '', '', 'RemoteSigned'), 'RemoteSigned|run')
+    'policy-user-undefined'    = @(@('', '', '', '', 'Undefined', 'Unrestricted'), 'Unrestricted|run')
+    'policy-user-beats-machine' = @(@('', '', '', '', 'AllSigned', 'RemoteSigned'), 'AllSigned|skip')
+    'policy-bypass'            = @(@('', '', '', '', 'Bypass', ''), 'Bypass|run')
+    'policy-default'           = @(@('', '', '', '', 'Default', ''), 'Restricted|skip')
+    'policy-restricted'        = @(@('', '', '', '', 'Restricted', 'RemoteSigned'), 'Restricted|skip')
+    'policy-lowercase'         = @(@('', '', '', '', 'remotesigned', ''), 'remotesigned|run')
+    'policy-unknown'           = @(@('', '', '', '', 'Foo', ''), 'Foo|skip')
+    'policy-gpo-off'           = @(@('0', '', '', '', 'RemoteSigned', ''), 'Restricted|skip')
+    'policy-usergpo-allsigned' = @(@('', '', '1', 'AllSigned', 'RemoteSigned', ''), 'AllSigned|skip')
+    'policy-machinegpo-first'  = @(@('1', 'RemoteSigned', '1', 'Restricted', '', ''), 'RemoteSigned|run')
+    'policy-gpo-no-value'      = @(@('1', '', '', '', 'RemoteSigned', ''), 'RemoteSigned|run')
+    'policy-gpo-not-enabled'   = @(@('', 'Unrestricted', '', '', '', ''), 'Restricted|skip')
+}
 $lnkId = [ordered]@{
     'lnkid-plain'  = @('--client-id 111222333', '111222333')
     'lnkid-middle' = @('--foo --client-id   444555 --bar', '444555')
@@ -99,6 +127,10 @@ foreach ($name in $lnkId.Keys) {
     [IO.File]::WriteAllBytes((Join-Path $cases $name), [byte[]]@())
     $l = $ws.CreateShortcut((Join-Path $work "$name.lnk")); $l.TargetPath = Join-Path $work 'own.exe'; $l.Arguments = $lnkId[$name][0]; $l.Save()
 }
+foreach ($name in $policy.Keys) {
+    [IO.File]::WriteAllBytes((Join-Path $cases $name), [byte[]]@())
+    [IO.File]::WriteAllText((Join-Path $work "$name.in"), ($policy[$name][0] -join '|'), $utf8)
+}
 Start-Sleep -Milliseconds 50
 
 function Write-Result([bool]$ok, [string]$name) {
@@ -119,7 +151,8 @@ try {
     foreach ($name in $table.Keys) {
         $want = $table[$name][1]
         $path = CasePath $name
-        $got = if (Test-Path $path) { [IO.File]::ReadAllBytes($path) } else { $null }
+        # The comma keeps an empty file's empty array from unrolling to $null
+        $got = if (Test-Path $path) { , [IO.File]::ReadAllBytes($path) } else { $null }
         $ok = if ($null -eq $want) { $null -eq $got } else { ($null -ne $got) -and ([Convert]::ToBase64String($got) -eq [Convert]::ToBase64String([byte[]]$want)) }
         if ($stamps.ContainsKey($name) -and (Get-Item $path).LastWriteTimeUtc -ne $stamps[$name]) { $ok = $false }
         if (($wantSkipped -contains $name) -ne ($skipped -contains $name)) { $ok = $false }
@@ -138,7 +171,14 @@ try {
         $got = [IO.File]::ReadAllText((Join-Path $work "$name.out"))
         Write-Result ($got -eq $lnkId[$name][1]) $name
     }
-    $total = $table.Count + $lnkDel.Count + $lnkId.Count
+    foreach ($name in $policy.Keys) {
+        $out = Join-Path $work "$name.out"
+        $got = if (Test-Path $out) { [IO.File]::ReadAllText($out) } else { '(no output)' }
+        $ok = $got -ceq $policy[$name][1]
+        Write-Result $ok $name
+        if (-not $ok) { Write-Host "      got: $got  want: $($policy[$name][1])" }
+    }
+    $total = $table.Count + $lnkDel.Count + $lnkId.Count + $policy.Count
     if ($failures) { throw "$failures of $total installer code case(s) failed." }
     Write-Host "All $total installer code cases passed."
 } finally {
