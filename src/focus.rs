@@ -1,5 +1,5 @@
 //! Focus rules from `focus.json` and folder-pattern matching.
-use std::{fs, io, path::Path};
+use std::{fs, io, path::PathBuf, time::SystemTime};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
@@ -35,29 +35,113 @@ struct FocusFile {
     rules: Vec<FocusRule>,
 }
 
-/// Reads the rules from `path`; a missing or bad file yields no rules.
-pub fn load_rules(path: &Path) -> Vec<FocusRule> {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
-        Err(e) => {
-            log::info!("[!] Cannot read focus config {}: {e}", path.display());
-            return Vec::new();
+/// A rule with its folder patterns compiled once, at load time.
+#[derive(Debug, Clone)]
+pub struct CompiledRule {
+    pub rule: FocusRule,
+    matcher: PathMatcher,
+}
+
+impl CompiledRule {
+    /// Compiles the rule's patterns, logging each bad one.
+    pub fn new(rule: FocusRule) -> Self {
+        let matcher = PathMatcher::new(&rule.patterns);
+        Self { rule, matcher }
+    }
+}
+
+/// Modification time plus length: coarse clocks can give two writes the same mtime.
+type Stamp = (SystemTime, u64);
+
+/// Reads `focus.json` and reloads it only when the file changes.
+#[derive(Debug)]
+pub struct FocusStore {
+    path: PathBuf,
+    rules: Vec<CompiledRule>,
+    /// Stamp of the content `rules` came from.
+    seen: Option<Stamp>,
+    /// Stamp of the last unparsable content, so it is logged once.
+    bad: Option<Stamp>,
+    /// Last I/O error seen, so a persistent one is logged once.
+    io_error: Option<String>,
+}
+
+impl FocusStore {
+    /// Creates a store for `path`; nothing is read until `rules` is called.
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            rules: Vec::new(),
+            seen: None,
+            bad: None,
+            io_error: None,
         }
-    };
-    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    match serde_json::from_slice::<FocusFile>(text) {
-        Ok(file) => file.rules,
-        Err(e) => {
-            log::info!("[!] Bad focus config {}: {e}", path.display());
-            Vec::new()
+    }
+
+    /// Returns the last good rules, reloading first if the file changed.
+    pub fn rules(&mut self) -> &[CompiledRule] {
+        self.refresh();
+        &self.rules
+    }
+
+    fn refresh(&mut self) {
+        let stamp = match fs::metadata(&self.path) {
+            Ok(meta) => meta.modified().ok().map(|m| (m, meta.len())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.io_error = None;
+                self.rules.clear();
+                self.seen = None;
+                self.bad = None;
+                return;
+            }
+            Err(e) => {
+                self.note_io_error("stat", &e);
+                return;
+            }
+        };
+        if stamp.is_some() && (stamp == self.seen || stamp == self.bad) {
+            return;
+        }
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                // Possibly a transient lock: retry on the next call.
+                self.note_io_error("read", &e);
+                return;
+            }
+        };
+        self.io_error = None;
+        let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        match serde_json::from_slice::<FocusFile>(text) {
+            Ok(file) => {
+                self.rules = file.rules.into_iter().map(CompiledRule::new).collect();
+                self.seen = stamp;
+                self.bad = None;
+            }
+            Err(e) => {
+                // Keep the last good rules and never touch the user's file.
+                log::info!("[!] Bad focus config {}: {e}", self.path.display());
+                self.bad = stamp;
+            }
+        }
+    }
+
+    fn note_io_error(&mut self, what: &str, e: &io::Error) {
+        let msg = format!("{what} {}: {e}", self.path.display());
+        if self.io_error.as_deref() != Some(&msg) {
+            log::info!("[!] Cannot {msg}");
+            self.io_error = Some(msg);
         }
     }
 }
 
-/// Matching needs one slash style and no trailing slash.
+/// Matching needs one slash style and no trailing slash, except on a drive root (`C:/`).
 fn normalize(path: &str) -> String {
-    path.replace('\\', "/").trim_end_matches('/').to_string()
+    let mut p = path.replace('\\', "/").trim_end_matches('/').to_string();
+    if p.len() == 2 && p.ends_with(':') {
+        p.push('/');
+    }
+    p
 }
 
 /// Case-insensitive folder globs that treat `/` and `\` alike.
@@ -98,20 +182,36 @@ impl PathMatcher {
         Self { set }
     }
 
-    /// Whether `cwd` matches any pattern; an empty `cwd` never does.
+    /// Whether `cwd` or any of its ancestors matches; an empty `cwd` never does.
+    ///
+    /// Ancestors count so that a pattern naming a folder hides everything below it.
     pub fn matches(&self, cwd: &str) -> bool {
-        !cwd.is_empty() && self.set.is_match(normalize(cwd))
+        if cwd.is_empty() {
+            return false;
+        }
+        let mut current = normalize(cwd);
+        loop {
+            if self.set.is_match(&current) {
+                return true;
+            }
+            let Some(i) = current.rfind('/') else {
+                return false;
+            };
+            let parent = normalize(&current[..i]);
+            if parent.is_empty() || parent == current {
+                return false;
+            }
+            current = parent;
+        }
     }
 }
 
 /// Returns the first rule with a pattern matching `cwd`.
-pub fn match_rule<'a>(cwd: &str, rules: &'a [FocusRule]) -> Option<&'a FocusRule> {
-    if cwd.is_empty() {
-        return None;
-    }
+pub fn match_rule<'a>(cwd: &str, rules: &'a [CompiledRule]) -> Option<&'a FocusRule> {
     rules
         .iter()
-        .find(|rule| PathMatcher::new(&rule.patterns).matches(cwd))
+        .find(|c| c.matcher.matches(cwd))
+        .map(|c| &c.rule)
 }
 
 #[cfg(test)]
@@ -159,20 +259,24 @@ mod tests {
         assert!(matcher.matches(r"C:\ok\x"));
     }
 
+    fn compiled(rules: Vec<FocusRule>) -> Vec<CompiledRule> {
+        rules.into_iter().map(CompiledRule::new).collect()
+    }
+
+    fn rule(name: &str, patterns: &[&str]) -> FocusRule {
+        FocusRule {
+            name: name.into(),
+            patterns: patterns.iter().map(|s| (*s).to_string()).collect(),
+            ..FocusRule::default()
+        }
+    }
+
     #[test]
     fn first_rule_wins() {
-        let rules = vec![
-            FocusRule {
-                name: "a".into(),
-                patterns: vec!["C:/projects/*".into()],
-                ..FocusRule::default()
-            },
-            FocusRule {
-                name: "b".into(),
-                patterns: vec!["C:/projects/special/*".into()],
-                ..FocusRule::default()
-            },
-        ];
+        let rules = compiled(vec![
+            rule("a", &["C:/projects/*"]),
+            rule("b", &["C:/projects/special/*"]),
+        ]);
         let hit = match_rule(r"C:\projects\special\x", &rules).expect("a rule matches");
         assert_eq!(hit.name, "a");
         assert!(match_rule(r"E:\nope", &rules).is_none());
@@ -180,26 +284,79 @@ mod tests {
     }
 
     #[test]
-    fn examples_focus_json_parses() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/focus.json");
-        let rules = load_rules(&path);
-        assert_eq!(rules.len(), 2);
-        assert_eq!(rules[0].name, "Company Work");
-        assert_eq!(rules[0].patterns, ["~/work/*", "D:/company/*"]);
-        assert_eq!(rules[0].buttons[0].label, "Docs");
-        assert!(rules[0].reset_timer_on_enter);
-        assert_eq!(rules[1].small_image, None);
+    fn trailing_backslash_pattern_hides_children() {
+        let matcher = m(&[r"C:\Projects\Secret\"]);
+        assert!(matcher.matches(r"C:\projects\secret\x"));
+        assert!(matcher.matches(r"C:\projects\secret\"));
     }
 
     #[test]
-    fn load_rules_tolerates_bom_missing_and_bad_json() {
+    fn bare_folder_pattern_hides_children() {
+        let matcher = m(&[r"C:\Projects\Secret"]);
+        assert!(matcher.matches(r"C:\Projects\Secret\a\b"));
+        assert!(matcher.matches(r"C:\Projects\Secret\"));
+        assert!(!matcher.matches(r"C:\Projects\SecretOther\a"));
+    }
+
+    #[test]
+    fn bad_pattern_rule_is_skipped_by_match_rule() {
+        let rules = compiled(vec![rule("bad", &["[unclosed"]), rule("ok", &["C:/ok/*"])]);
+        assert_eq!(
+            match_rule(r"C:\ok\x", &rules).expect("ok matches").name,
+            "ok"
+        );
+        assert!(match_rule(r"C:\elsewhere", &rules).is_none());
+    }
+
+    #[test]
+    fn drive_root_cwd_matches() {
+        assert!(m(&["C:/*"]).matches(r"C:\"));
+        assert!(m(&["C:/"]).matches(r"C:\projects\x"));
+        assert!(m(&["C:/*"]).matches("C:"));
+        assert!(!m(&["D:/*"]).matches(r"C:\"));
+    }
+
+    #[test]
+    fn examples_focus_json_parses() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/focus.json");
+        let mut store = FocusStore::new(path);
+        let rules = store.rules();
+        assert_eq!(rules.len(), 2);
+        let first = &rules[0].rule;
+        assert_eq!(first.name, "Company Work");
+        assert_eq!(first.patterns, ["~/work/*", "D:/company/*"]);
+        assert_eq!(first.buttons[0].label, "Docs");
+        assert!(first.reset_timer_on_enter);
+        assert_eq!(rules[1].rule.small_image, None);
+    }
+
+    #[test]
+    fn focus_store_reloads_only_on_change() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let good = dir.path().join("good.json");
-        fs::write(&good, b"\xEF\xBB\xBF{\"rules\":[{\"name\":\"x\"}]}").expect("write");
-        assert_eq!(load_rules(&good).len(), 1);
-        assert_eq!(load_rules(&dir.path().join("missing.json")).len(), 0);
-        let bad = dir.path().join("bad.json");
-        fs::write(&bad, "{nope").expect("write");
-        assert_eq!(load_rules(&bad).len(), 0);
+        let path = dir.path().join("focus.json");
+        let mut store = FocusStore::new(path.clone());
+        assert_eq!(store.rules().len(), 0, "missing file gives no rules");
+
+        fs::write(&path, b"\xEF\xBB\xBF{\"rules\":[{\"name\":\"x\"}]}").expect("write");
+        assert_eq!(store.rules().len(), 1, "BOM accepted");
+        let seen = store.seen;
+        assert_eq!(store.rules().len(), 1);
+        assert_eq!(store.seen, seen);
+
+        fs::write(&path, "{nope, longer than before").expect("write");
+        assert_eq!(store.rules().len(), 1, "bad JSON keeps last good rules");
+        assert_eq!(store.rules().len(), 1);
+        assert!(store.bad.is_some());
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            "{nope, longer than before"
+        );
+
+        fs::write(&path, "{\"rules\":[{\"name\":\"a\"},{\"name\":\"b\"}]}").expect("write");
+        assert_eq!(store.rules().len(), 2);
+        assert!(store.bad.is_none());
+
+        fs::remove_file(&path).expect("remove");
+        assert_eq!(store.rules().len(), 0);
     }
 }
