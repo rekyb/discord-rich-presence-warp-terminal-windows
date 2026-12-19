@@ -2,6 +2,8 @@
 #![windows_subsystem = "windows"]
 
 #[cfg_attr(not(test), expect(dead_code, reason = "used by the presence task"))]
+mod focus;
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the presence task"))]
 mod git;
 mod logging;
 #[expect(
