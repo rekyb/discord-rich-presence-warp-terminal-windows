@@ -11,6 +11,8 @@ mod logging;
     reason = "settings_file is used by the daemon and tray tasks"
 )]
 mod paths;
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the daemon task"))]
+mod presence;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "used by the daemon and tray tasks")
