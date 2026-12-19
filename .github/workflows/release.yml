@@ -18,6 +18,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check that the tag matches the Cargo version
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
+          $inPackage = $false
+          $version = $null
+          foreach ($line in Get-Content Cargo.toml) {
+              if ($line -match '^\s*\[(.+)\]\s*$') { $inPackage = ($Matches[1] -eq 'package'); continue }
+              if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"') { $version = $Matches[1]; break }
+          }
+          if (-not $version) { throw 'Could not read the version from Cargo.toml.' }
+          if ($tagVersion -ne $version) {
+              throw "Tag $env:GITHUB_REF_NAME does not match the Cargo.toml version $version."
+          }
+          Write-Host "Tag and Cargo.toml agree on $version."
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -36,22 +52,6 @@ jobs:
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
 
-      - name: Check that the tag matches the Cargo version
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
-          $inPackage = $false
-          $version = $null
-          foreach ($line in Get-Content Cargo.toml) {
-              if ($line -match '^\s*\[(.+)\]\s*$') { $inPackage = ($Matches[1] -eq 'package'); continue }
-              if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"') { $version = $Matches[1]; break }
-          }
-          if (-not $version) { throw 'Could not read the version from Cargo.toml.' }
-          if ($tagVersion -ne $version) {
-              throw "Tag $env:GITHUB_REF_NAME does not match the Cargo.toml version $version."
-          }
-          Write-Host "Tag and Cargo.toml agree on $version."
-
       - name: Build the installer
         env:
           WARP_RPC_CLIENT_ID: ${{ secrets.WARP_RPC_CLIENT_ID }}
@@ -68,7 +68,7 @@ jobs:
           if-no-files-found: error
 
       - name: Draft the release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

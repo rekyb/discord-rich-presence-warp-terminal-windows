@@ -19,14 +19,15 @@ Show your **Warp Terminal** activity on Discord with custom text, icons, buttons
 
 ## Install
 
-Requires Windows 10 or 11 and the Discord desktop app.
+Requires 64-bit Windows 10 or 11 and the Discord desktop app.
 
 1. Download `WarpDiscordPresence-Setup-x.y.z.exe` from the [Releases page](https://github.com/rekyb/discord-rich-presence-warp-terminal-windows/releases/latest) and run it. No admin rights are needed.
-2. The wizard asks for:
+2. The wizard asks for, in this order:
+   * **Options** (both checked by default):
+     * **Start at login**: puts a shortcut in your Startup folder.
+     * **Add the PowerShell hook**: adds the status hook to your Windows PowerShell and PowerShell 7 profiles. Profiles saved as UTF-16 are left alone, and the wizard tells you the line to add yourself.
    * **Discord Application ID** (optional): leave it empty to use the built-in one.
-   * **Start at login**: puts a shortcut in your Startup folder.
-   * **Add the PowerShell hook**: adds the status hook to your Windows PowerShell and PowerShell 7 profiles. Profiles saved as UTF-16 are left alone, and the wizard tells you the line to add yourself.
-   * **Launch**: starts the app when setup finishes.
+   * Then it installs, and at the end offers to **Launch** the app.
 3. Open a new Warp tab.
 
 The app is installed to `%LOCALAPPDATA%\Programs\Warp Discord Presence` and also gets a Start Menu entry.

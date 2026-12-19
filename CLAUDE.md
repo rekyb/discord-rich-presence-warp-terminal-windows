@@ -17,7 +17,7 @@ Guidance for working in this repo. The project is a single Rust tray app, `warp-
 
 ## Releasing
 
-1. Bump `version` in `Cargo.toml` and commit.
+1. Bump `version` in `Cargo.toml`, run `cargo build` (it updates `Cargo.lock`, which the workflow's `--locked` steps need) and commit both files.
 2. `git tag vX.Y.Z && git push origin vX.Y.Z`. The tag must equal the Cargo version, or the workflow fails.
 3. `.github/workflows/release.yml` tests, builds the installer and drafts the release. Review the draft on GitHub and publish it.
 4. The repo secret `WARP_RPC_CLIENT_ID` must be set (`gh secret set WARP_RPC_CLIENT_ID`). Without it the build has no built-in Application ID and the workflow prints a warning. Never commit it.
