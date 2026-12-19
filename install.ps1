@@ -12,7 +12,7 @@ param(
     [string]$ClientId,      # Discord Application ID (needed for -Autostart; reused from the shortcut if omitted)
     [switch]$ProfileHook,   # add the status writer to your PowerShell profile
     [switch]$Autostart,     # build, start at login (Startup folder shortcut) and start now
-    [switch]$Uninstall      # remove the profile line, the Startup shortcut and .venv
+    [switch]$Uninstall      # remove this checkout's profile line and Startup shortcut, and .venv
 )
 $ErrorActionPreference = 'Stop'
 $repo     = $PSScriptRoot
@@ -40,18 +40,30 @@ function Stop-Presence {
     if ($procs) { $procs | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue }
 }
 
+# True for a marked hook line that dot-sources $Script (case-insensitive). Lines for another
+# copy, such as the installer's in %LOCALAPPDATA%\Programs, don't match.
+function Test-OwnHookLine([string]$Line, [string]$Script) {
+    ($Line -match '# warp-discord-presence\s*$') -and
+        $Line.ToLowerInvariant().Contains(('"' + $Script + '"').ToLowerInvariant())
+}
+
 if ($Uninstall) {
     foreach ($p in $profiles) {
         if (Test-Path $p) {
-            $kept = @(Get-Content -Encoding UTF8 $p | Where-Object { $_ -notmatch '# warp-discord-presence$' })
-            [IO.File]::WriteAllLines($p, [string[]]$kept, $utf8)
+            $lines = @(Get-Content -Encoding UTF8 $p)
+            $kept = @($lines | Where-Object { -not (Test-OwnHookLine $_ $hook) })
+            if ($kept.Count -ne $lines.Count) { [IO.File]::WriteAllLines($p, [string[]]$kept, $utf8) }
         }
     }
-    if (Test-Path $shortcut) { Remove-Item $shortcut }
+    # Only this checkout's shortcut; the installer's points at its own copy
+    if ((Test-Path $shortcut) -and
+        ((New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath -eq $exe)) {
+        Remove-Item $shortcut
+    }
     Stop-Presence
     $venv = Join-Path $repo '.venv'
     if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
-    Write-Host 'Removed profile hook, autostart shortcut and .venv; stopped running instances.'
+    Write-Host "Removed this checkout's profile hook and autostart shortcut, and .venv; stopped running instances."
     Write-Host "Your settings in $env:APPDATA\warp_rpc were left alone."
     return
 }

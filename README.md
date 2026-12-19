@@ -207,7 +207,7 @@ The installer's "Start at login" task does this. From source, `install.ps1 -Auto
 
 * Log: `%LOCALAPPDATA%\warp_rpc\warp_rpc.log`
 * Stop: **Quit** in the tray menu
-* Remove a source install: `.\install.ps1 -Uninstall` (your `%APPDATA%\warp_rpc` settings are kept)
+* Remove a source install: `.\install.ps1 -Uninstall` removes only this checkout's profile line and Startup shortcut (your `%APPDATA%\warp_rpc` settings are kept)
 
 ## Configuration
 
