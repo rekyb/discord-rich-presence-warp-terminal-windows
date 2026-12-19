@@ -170,9 +170,10 @@ end;
 procedure AddProfileHooks;
 var
   I: Integer;
-  HookLine: String;
+  HookLine, Skipped: String;
 begin
   HookLine := '. "' + HookScript + '"  ' + HookMarker;
+  Skipped := '';
   for I := 0 to 1 do
     case AddHookToFile(ProfilePath(I), HookLine) of
       HookFailed:
@@ -180,12 +181,16 @@ begin
       HookSkippedUtf16:
         begin
           Log('Left the UTF-16 profile alone: ' + ProfilePath(I));
-          SuppressibleMsgBox('Your PowerShell profile is saved as UTF-16, so Setup did not change it:' + #13#10 +
-            ProfilePath(I) + #13#10#13#10 +
-            'To turn on the status hook, add this line to it yourself:' + #13#10 + HookLine,
-            mbInformation, MB_OK, IDOK);
+          Skipped := Skipped + ProfilePath(I) + #13#10;
         end;
     end;
+  // One message for all skipped profiles, and none in silent installs: /SILENT and /VERYSILENT
+  // alone don't suppress message boxes, and an unattended install must never block.
+  if (Skipped <> '') and not WizardSilent then
+    SuppressibleMsgBox('These PowerShell profiles are saved as UTF-16, so Setup did not change them:' + #13#10 +
+      Skipped + #13#10 +
+      'To turn on the status hook, add this line to each of them yourself:' + #13#10 + HookLine,
+      mbInformation, MB_OK, IDOK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
