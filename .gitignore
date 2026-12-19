@@ -13,3 +13,6 @@ tmp/
 /tmp/
 # Rust build output
 /target
+
+# Installer output
+/dist
