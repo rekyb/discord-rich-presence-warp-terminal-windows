@@ -1,28 +1,26 @@
 //! Discord Rich Presence for Warp Terminal: tray app entry point.
 #![windows_subsystem = "windows"]
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the presence task"))]
+mod daemon;
 mod focus;
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the presence task"))]
 mod git;
 mod logging;
-#[expect(
-    dead_code,
-    reason = "settings_file is used by the daemon and tray tasks"
-)]
 mod paths;
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the daemon task"))]
 mod presence;
+mod procs;
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "used by the daemon and tray tasks")
+    expect(dead_code, reason = "current and save are used by the tray task")
 )]
 mod settings;
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the daemon task"))]
 mod status;
 mod win;
 
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
 use clap::Parser;
+
+use settings::Settings;
 
 /// Command-line flags.
 #[derive(Debug, Parser)]
@@ -47,7 +45,17 @@ fn main() -> anyhow::Result<()> {
     logging::init(cli.dry_run)?;
     log::info!("[*] Status file: {}", paths::status_file().display());
     log::info!("[*] Focus config: {}", paths::focus_file().display());
-    // Wired up by the daemon task.
-    let _ = (cli.client_id, cli.once);
-    Ok(())
+    let client_id = cli.client_id.unwrap_or_default();
+    if !cli.dry_run && (client_id.is_empty() || !client_id.bytes().all(|b| b.is_ascii_digit())) {
+        log::info!("[!] Set your Discord Application ID: --client-id 123... or DISCORD_CLIENT_ID");
+        std::process::exit(2);
+    }
+    let opts = daemon::RunOptions {
+        client_id,
+        dry_run: cli.dry_run,
+        once: cli.once,
+        stop: Arc::new(AtomicBool::new(false)),
+    };
+    let shared = Arc::new(Mutex::new(Settings::default()));
+    daemon::run(opts, shared, || {})
 }
