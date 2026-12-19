@@ -114,7 +114,7 @@ Create `%APPDATA%\warp_rpc\focus.json` (see `examples/focus.json`):
 * **Show shell**: show or hide the shell name (and its small icon).
 * **Show timer**: show or hide the elapsed timer.
 * **Show Warp button**: show or hide the Warp button.
-* **Edit hidden folders鈥?*: opens `settings.json` in Notepad.
+* **Edit hidden folders…**: opens `settings.json` in Notepad.
 * **Open log**: opens `warp_rpc.log`.
 * **Quit**: stops `warp-rpc`.
 
@@ -159,10 +159,10 @@ A pattern hides that folder **and everything inside it**. In a hidden folder the
 | Privacy and display switches | tray menu or `settings.json` | see above |
 | Status file | `RPC_STATUS_FILE` | `%LOCALAPPDATA%\warp_rpc\status.json` |
 | Focus rules | `FOCUS_CFG` | `%APPDATA%\warp_rpc\focus.json` |
-| Warp process name(s) | `WARP_EXE_NAMES` (comma鈥憇eparated) | `warp.exe` |
+| Warp process name(s) | `WARP_EXE_NAMES` (comma‑separated) | `warp.exe` |
 | Poll interval | fixed | 5 s |
 
-Buttons: max 2, http/https only. Discord rate鈥憀imits updates, so `warp-rpc` only sends when something changed.
+Buttons: max 2, http/https only. Discord rate‑limits updates, so `warp-rpc` only sends when something changed.
 
 ## Troubleshooting
 
@@ -176,25 +176,26 @@ Buttons: max 2, http/https only. Discord rate鈥憀imits updates, so `warp-rpc` 
 ## Project structure
 
 ```
-鈹溾攢 Cargo.toml, Cargo.lock
-鈹溾攢 src/
-鈹? 鈹溾攢 main.rs                 startup and command line
-鈹? 鈹溾攢 daemon.rs               presence loop and Discord connection
-鈹? 鈹溾攢 presence.rs             builds the card text
-鈹? 鈹溾攢 focus.rs                focus rules
-鈹? 鈹溾攢 settings.rs             settings.json
-鈹? 鈹溾攢 tray.rs                 tray icon and menu
-鈹? 鈹溾攢 procs.rs                Warp process detection
-鈹? 鈹溾攢 status.rs, git.rs       shell status file, git branch
-鈹? 鈹溾攢 paths.rs, logging.rs    file locations, log file
-鈹? 鈹斺攢 single_instance.rs, win.rs   single-instance mutex, Win32 calls
-鈹溾攢 install.ps1                build, profile hook, autostart, uninstall
-鈹溾攢 shell/
-鈹? 鈹溾攢 warp_rpc.ps1            PowerShell status writer
-鈹? 鈹斺攢 warp_rpc.bash           Git Bash / WSL status writer
-鈹溾攢 examples/focus.json
-鈹斺攢 icon/                      warp, bash, zsh asset images
+├─ Cargo.toml, Cargo.lock
+├─ src/
+│  ├─ main.rs                 startup and command line
+│  ├─ daemon.rs               presence loop and Discord connection
+│  ├─ presence.rs             builds the card text
+│  ├─ focus.rs                focus rules
+│  ├─ settings.rs             settings.json
+│  ├─ tray.rs                 tray icon and menu
+│  ├─ procs.rs                Warp process detection
+│  ├─ status.rs, git.rs       shell status file, git branch
+│  ├─ paths.rs, logging.rs    file locations, log file
+│  └─ single_instance.rs, win.rs   single-instance mutex, Win32 calls
+├─ install.ps1                build, profile hook, autostart, uninstall
+├─ shell/
+│  ├─ warp_rpc.ps1            PowerShell status writer
+│  └─ warp_rpc.bash           Git Bash / WSL status writer
+├─ examples/focus.json
+└─ icon/                      warp, bash, zsh asset images
 ```
+
 ## Security & TOS
 
 * No client modification and no self‑botting; uses public desktop IPC.

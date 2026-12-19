@@ -31,16 +31,19 @@ $profiles = @(
 
 # Stops warp-rpc.exe and any old Python instance (pythonw running the retired script).
 function Stop-Presence {
-    Get-Process -Name 'warp-rpc' -ErrorAction SilentlyContinue | Stop-Process -Force
+    $procs = @(Get-Process -Name 'warp-rpc' -ErrorAction SilentlyContinue)
+    $procs | Stop-Process -Force
     Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" |
         Where-Object { $_.CommandLine -like '*warp_discord_presence.py*' } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $procs += Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
+    # Let them exit so the exe and .venv are not locked
+    if ($procs) { $procs | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue }
 }
 
 if ($Uninstall) {
     foreach ($p in $profiles) {
         if (Test-Path $p) {
-            $kept = @(Get-Content $p | Where-Object { $_ -notmatch '# warp-discord-presence$' })
+            $kept = @(Get-Content -Encoding UTF8 $p | Where-Object { $_ -notmatch '# warp-discord-presence$' })
             [IO.File]::WriteAllLines($p, [string[]]$kept, $utf8)
         }
     }
