@@ -23,7 +23,7 @@ use winit::{
 
 use crate::{
     paths,
-    settings::{FolderMode, Settings, SettingsStore},
+    settings::{FolderMode, RestoreOutcome, Settings, SettingsStore},
     win,
 };
 
@@ -166,6 +166,7 @@ struct Items {
     timer: CheckMenuItem,
     button: CheckMenuItem,
     edit_hidden: MenuItem,
+    restore_defaults: MenuItem,
     open_log: MenuItem,
     quit: MenuItem,
 }
@@ -175,6 +176,7 @@ struct Items {
 enum Click {
     Change(Choice),
     EditHidden,
+    RestoreDefaults,
     OpenLog,
     Quit,
 }
@@ -193,6 +195,7 @@ impl Items {
             timer: check("Show timer", m.timer),
             button: check("Show Warp button", m.button),
             edit_hidden: MenuItem::new("Edit hidden folders\u{2026}", true, None),
+            restore_defaults: MenuItem::new("Restore default settings", true, None),
             open_log: MenuItem::new("Open log", true, None),
             quit: MenuItem::new("Quit", true, None),
         }
@@ -211,6 +214,7 @@ impl Items {
             &self.button,
             &PredefinedMenuItem::separator(),
             &self.edit_hidden,
+            &self.restore_defaults,
             &self.open_log,
             &PredefinedMenuItem::separator(),
             &self.quit,
@@ -238,6 +242,7 @@ impl Items {
             (self.timer.id(), Click::Change(Choice::ToggleTimer)),
             (self.button.id(), Click::Change(Choice::ToggleButton)),
             (self.edit_hidden.id(), Click::EditHidden),
+            (self.restore_defaults.id(), Click::RestoreDefaults),
             (self.open_log.id(), Click::OpenLog),
             (self.quit.id(), Click::Quit),
         ];
@@ -412,6 +417,22 @@ impl App {
         open_file(&path);
     }
 
+    fn restore_defaults(&mut self) {
+        match self.store.restore_defaults() {
+            Ok(outcome) => {
+                *self.shared.lock().unwrap_or_else(PoisonError::into_inner) =
+                    self.store.effective();
+                match outcome {
+                    RestoreOutcome::BackedUp => {
+                        log::info!("[*] Restored default settings (backup: settings.json.bak)");
+                    }
+                    RestoreOutcome::NoFile => log::info!("[*] Restored default settings"),
+                }
+            }
+            Err(e) => log::info!("[!] Can't restore default settings (nothing changed): {e}"),
+        }
+    }
+
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(daemon) = self.daemon.take() {
@@ -471,6 +492,10 @@ impl ApplicationHandler<UserEvent> for App {
                         self.resync();
                     }
                     Some(Click::EditHidden) => self.edit_hidden_folders(),
+                    Some(Click::RestoreDefaults) => {
+                        self.restore_defaults();
+                        self.resync();
+                    }
                     Some(Click::OpenLog) => open_file(&paths::log_file()),
                     Some(Click::Quit) => {
                         log::info!("[*] Quit from tray");

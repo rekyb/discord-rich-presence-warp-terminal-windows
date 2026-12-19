@@ -115,6 +115,7 @@ Create `%APPDATA%\warp_rpc\focus.json` (see `examples/focus.json`):
 * **Show timer**: show or hide the elapsed timer.
 * **Show Warp button**: show or hide the Warp button.
 * **Edit hidden folders…**: opens `settings.json` with the program associated with `.json` files, or Notepad if there is none. If the file doesn't exist yet, it is created with the defaults first (an empty `hidden_folders` list to fill in).
+* **Restore default settings**: resets `settings.json` to the defaults and keeps the old file as `settings.json.bak`.
 * **Open log**: opens `warp_rpc.log`.
 * **Quit**: stops `warp-rpc`.
 
@@ -127,8 +128,9 @@ The file is JSON, so a backslash must be doubled. Write Windows paths with `/` o
 If the file has errors (bad JSON, or it can't be read), it is never overwritten:
 
 * If it is broken when `warp-rpc` starts, the presence stays **paused** until you fix it, so nothing you meant to hide is shown.
-* If it breaks later, the last good settings stay in use.
+* If an edit breaks it later (for example an unescaped backslash in a folder path), the presence **pauses** until it is fixed, so a folder you were just adding is never shown by accident. A file that is only temporarily unreadable (locked by another program) keeps the last good settings.
 * Either way the tray tooltip says *Warp Discord Presence (settings.json has errors)*, the log says why, and the tray menu won't save changes until the file is fixed.
+* To start over, use **Restore default settings** in the tray menu: it resets the file to the defaults and keeps a copy of the old one as `settings.json.bak` next to it (an older `.bak` is overwritten). It works even while the file is broken.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -172,7 +174,7 @@ Hidden folders always win over focus rules: in a hidden folder the card is the p
 | Warp process name(s) | `WARP_EXE_NAMES` (comma‑separated) | `warp.exe` |
 | Poll interval | fixed | 5 s |
 
-Buttons: max 2, http/https only. Discord rate‑limits updates, so `warp-rpc` only sends when something changed.
+Buttons: max 2, http/https only. Discord rate‑limits updates, so `warp-rpc` sends a new card only when something changed (an unchanged card is also resent every 60 s).
 
 ## Troubleshooting
 

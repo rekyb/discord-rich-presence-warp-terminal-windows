@@ -74,6 +74,8 @@ pub struct SettingsStore {
     bad: Option<Stamp>,
     /// Why the file on disk can't be used right now (bad JSON or an I/O error).
     file_error: Option<String>,
+    /// Whether the content on disk fails to parse; an edit in progress must not stay visible.
+    parse_broken: bool,
     /// Consecutive checks that found the file missing after it had been seen.
     missing_checks: u8,
 }
@@ -107,6 +109,7 @@ impl SettingsStore {
             good: false,
             bad: None,
             file_error: None,
+            parse_broken: false,
             missing_checks: 0,
         }
     }
@@ -117,9 +120,11 @@ impl SettingsStore {
         self
     }
 
-    /// The settings to act on: paused while a broken file has never parsed (fail closed).
+    /// The settings to act on: paused while the file's content is unparsable (fail closed).
+    ///
+    /// A transient I/O error after a good load keeps the last good settings unchanged.
     pub fn effective(&self) -> Settings {
-        if self.file_error.is_some() && !self.good {
+        if self.parse_broken || self.file_error.is_some() && !self.good {
             Settings {
                 enabled: false,
                 ..self.current.clone()
@@ -179,12 +184,14 @@ impl SettingsStore {
                 self.good = true;
                 self.seen = stamp;
                 self.bad = None;
+                self.parse_broken = false;
                 self.file_error = None;
                 self.current = settings;
             }
             Err(e) => {
-                // Never touch the user's file; keep the last good settings, or pause if none.
+                // Never touch the user's file; pause on the last good settings (or defaults).
                 self.bad = stamp;
+                self.parse_broken = true;
                 self.note_error(format!("Ignoring {}: {e:#}", self.path.display()));
             }
         }
@@ -194,7 +201,7 @@ impl SettingsStore {
     fn note_error(&mut self, msg: String) {
         if self.file_error.as_deref() != Some(&msg) {
             if self.reporting == Reporting::Log {
-                if self.good {
+                if self.good && !self.parse_broken {
                     log::info!("[!] {msg} (keeping the last good settings)");
                 } else {
                     log::info!("[!] {msg} (presence paused until it is fixed)");
@@ -215,6 +222,7 @@ impl SettingsStore {
             }
         }
         self.seen = None;
+        self.parse_broken = false;
         self.current = Settings::default();
     }
 
@@ -239,11 +247,41 @@ impl SettingsStore {
         self.primed = true;
         self.good = true;
         self.bad = None;
+        self.parse_broken = false;
         self.file_error = None;
         self.missing_checks = 0;
         self.current = settings.clone();
         Ok(())
     }
+
+    /// Where the previous file is kept by [`restore_defaults`](Self::restore_defaults).
+    pub fn backup_path(&self) -> PathBuf {
+        let mut bak = self.path.clone().into_os_string();
+        bak.push(".bak");
+        PathBuf::from(bak)
+    }
+
+    /// Backs the file up to `settings.json.bak`, then writes the defaults, even if it is broken.
+    ///
+    /// If the backup fails, the file is left alone and the error is returned.
+    pub fn restore_defaults(&mut self) -> io::Result<RestoreOutcome> {
+        let outcome = match fs::copy(&self.path, self.backup_path()) {
+            Ok(_) => RestoreOutcome::BackedUp,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => RestoreOutcome::NoFile,
+            Err(e) => return Err(e),
+        };
+        self.save(&Settings::default())?;
+        Ok(outcome)
+    }
+}
+
+/// What [`SettingsStore::restore_defaults`] did with the old file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// The old file was copied to `settings.json.bak` first.
+    BackedUp,
+    /// There was no file to back up.
+    NoFile,
 }
 
 #[cfg(test)]
@@ -287,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn bad_json_keeps_last_good_and_leaves_file_untouched() {
+    fn bad_json_pauses_on_last_good_and_leaves_file_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         fs::write(&path, "{\"show_branch\": false}").unwrap();
@@ -298,10 +336,16 @@ mod tests {
 
         let bad = "{ this is not json, and longer than before";
         fs::write(&path, bad).unwrap();
-        // The error state changed, the settings did not.
+        // Paused on the last good settings.
         assert!(store.refresh());
         assert!(!store.refresh());
-        assert_eq!(store.effective(), good);
+        assert_eq!(
+            store.effective(),
+            Settings {
+                enabled: false,
+                ..good
+            }
+        );
         assert!(store.file_error().is_some());
         assert_eq!(fs::read_to_string(&path).unwrap(), bad);
     }
@@ -406,6 +450,76 @@ mod tests {
     }
 
     #[test]
+    fn bad_edit_after_good_load_pauses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, "{\"enabled\": true, \"show_branch\": false}").unwrap();
+        let mut store = store_in(&dir);
+        store.refresh();
+        let good = store.effective();
+        assert!(good.enabled);
+
+        fs::write(&path, "{\"hidden_folders\": [\"C:\\clients\\acme\"]}").unwrap();
+        assert!(store.refresh());
+        assert!(store.file_error().is_some());
+        assert_eq!(
+            store.effective(),
+            Settings {
+                enabled: false,
+                ..good
+            }
+        );
+        // Stays paused on later ticks.
+        assert!(!store.refresh());
+        assert!(!store.effective().enabled);
+    }
+
+    #[test]
+    fn fixed_edit_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, "{}").unwrap();
+        let mut store = store_in(&dir);
+        store.refresh();
+        fs::write(&path, "{ broken").unwrap();
+        store.refresh();
+        assert!(!store.effective().enabled);
+
+        fs::write(&path, "{\"hidden_folders\": [\"C:/clients/acme\"]}").unwrap();
+        assert!(store.refresh());
+        let fixed = store.effective();
+        assert!(fixed.enabled);
+        assert_eq!(fixed.hidden_folders, ["C:/clients/acme"]);
+        assert_eq!(store.file_error(), None);
+
+        // A fixed file that itself says enabled=false stays paused.
+        fs::write(&path, "{ broken again").unwrap();
+        store.refresh();
+        fs::write(&path, "{\"enabled\": false}").unwrap();
+        store.refresh();
+        assert!(!store.effective().enabled);
+        assert_eq!(store.file_error(), None);
+    }
+
+    #[test]
+    fn io_error_after_good_load_keeps_last_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, "{\"show_timer\": false}").unwrap();
+        let mut store = store_in(&dir);
+        store.refresh();
+        let good = store.effective();
+        assert!(good.enabled);
+
+        // Swap the file for a directory: stat works, read fails, like a locked file.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        store.refresh();
+        assert!(store.file_error().is_some());
+        assert_eq!(store.effective(), good);
+    }
+
+    #[test]
     fn recovers_after_bad_json_is_fixed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -414,7 +528,7 @@ mod tests {
         store.refresh();
         fs::write(&path, "{ broken").unwrap();
         store.refresh();
-        assert!(store.effective().enabled, "a good load happened: keep it");
+        assert!(!store.effective().enabled, "a broken edit pauses");
         fs::write(&path, "{\"show_shell\": false, \"show_timer\": false}").unwrap();
         assert!(store.refresh());
         let fixed = store.effective();
@@ -465,5 +579,65 @@ mod tests {
         assert!(store.refresh());
         assert!(store.file_error().is_none());
         assert!(store.effective().enabled);
+    }
+
+    #[test]
+    fn restore_defaults_backs_up_and_writes_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let bad = b"{\"hidden_folders\": [\"C:\\clients\\acme\"]}";
+        fs::write(&path, bad).unwrap();
+        let mut store = store_in(&dir);
+        store.refresh();
+        assert!(store.file_error().is_some());
+
+        assert_eq!(store.restore_defaults().unwrap(), RestoreOutcome::BackedUp);
+        assert_eq!(fs::read(dir.path().join("settings.json.bak")).unwrap(), bad);
+        let mut fresh = store_in(&dir);
+        fresh.refresh();
+        assert_eq!(fresh.effective(), Settings::default());
+        assert_eq!(store.file_error(), None);
+        assert!(store.effective().enabled);
+        assert!(!store.refresh());
+        assert!(!dir.path().join("settings.json.tmp").exists());
+    }
+
+    #[test]
+    fn restore_defaults_without_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_in(&dir);
+        assert_eq!(store.restore_defaults().unwrap(), RestoreOutcome::NoFile);
+        assert!(!dir.path().join("settings.json.bak").exists());
+        let mut fresh = store_in(&dir);
+        fresh.refresh();
+        assert_eq!(fresh.effective(), Settings::default());
+        assert!(dir.path().join("settings.json").exists());
+    }
+
+    #[test]
+    fn restore_defaults_overwrites_old_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let bak = dir.path().join("settings.json.bak");
+        fs::write(&bak, "old backup").unwrap();
+        fs::write(dir.path().join("settings.json"), "{\"show_shell\": false}").unwrap();
+        let mut store = store_in(&dir);
+        store.refresh();
+        store.restore_defaults().unwrap();
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "{\"show_shell\": false}");
+        assert_eq!(store.effective(), Settings::default());
+    }
+
+    #[test]
+    fn restore_defaults_leaves_file_alone_when_backup_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, "{ broken").unwrap();
+        // A directory where the backup should go makes the copy fail.
+        fs::create_dir(dir.path().join("settings.json.bak")).unwrap();
+        let mut store = store_in(&dir);
+        store.refresh();
+        assert!(store.restore_defaults().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ broken");
+        assert!(store.file_error().is_some());
     }
 }
