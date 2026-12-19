@@ -4,7 +4,10 @@
 #[cfg_attr(not(test), expect(dead_code, reason = "used by the presence task"))]
 mod git;
 mod logging;
-#[expect(dead_code, reason = "settings_file is used by the settings task")]
+#[expect(
+    dead_code,
+    reason = "settings_file is used by the daemon and tray tasks"
+)]
 mod paths;
 #[cfg_attr(
     not(test),

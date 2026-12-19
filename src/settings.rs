@@ -60,6 +60,8 @@ pub struct SettingsStore {
     primed: bool,
     /// Stamp of the last unparsable content, so it is logged once.
     bad: Option<Stamp>,
+    /// Last I/O error seen (stat or read), so a persistent one is logged once.
+    io_error: Option<String>,
 }
 
 /// Modification time plus length: coarse clocks can give two writes the same mtime.
@@ -67,6 +69,13 @@ type Stamp = (SystemTime, u64);
 
 fn stamp_of(meta: &fs::Metadata) -> Option<Stamp> {
     Some((meta.modified().ok()?, meta.len()))
+}
+
+fn parse(bytes: &[u8]) -> anyhow::Result<Settings> {
+    use anyhow::Context;
+    let text = std::str::from_utf8(bytes).context("not valid UTF-8")?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_json::from_str(text).context("invalid JSON")
 }
 
 impl SettingsStore {
@@ -78,6 +87,7 @@ impl SettingsStore {
             seen: None,
             primed: false,
             bad: None,
+            io_error: None,
         }
     }
 
@@ -90,16 +100,28 @@ impl SettingsStore {
     pub fn load_if_changed(&mut self) -> Option<Settings> {
         let stamp = match fs::metadata(&self.path) {
             Ok(meta) => stamp_of(&meta),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return self.on_missing(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.io_error = None;
+                return self.on_missing();
+            }
             Err(e) => {
-                log::info!("[!] Can't stat {}: {e}", self.path.display());
+                self.note_io_error("stat", &e);
                 return None;
             }
         };
         if self.primed && stamp == self.seen || stamp.is_some() && stamp == self.bad {
             return None;
         }
-        match self.read_and_parse() {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                // Possibly a transient lock (sharing violation, antivirus): retry next call.
+                self.note_io_error("read", &e);
+                return None;
+            }
+        };
+        self.io_error = None;
+        match parse(&bytes) {
             Ok(settings) => {
                 self.primed = true;
                 self.seen = stamp;
@@ -116,6 +138,15 @@ impl SettingsStore {
         }
     }
 
+    /// Logs an I/O error only when it differs from the previous one.
+    fn note_io_error(&mut self, what: &str, e: &io::Error) {
+        let msg = format!("{what} {}: {e}", self.path.display());
+        if self.io_error.as_deref() != Some(&msg) {
+            log::info!("[!] Can't {msg}");
+            self.io_error = Some(msg);
+        }
+    }
+
     fn on_missing(&mut self) -> Option<Settings> {
         if self.primed && self.seen.is_none() {
             return None;
@@ -127,14 +158,6 @@ impl SettingsStore {
         Some(self.current.clone())
     }
 
-    fn read_and_parse(&self) -> anyhow::Result<Settings> {
-        use anyhow::Context;
-        let bytes = fs::read(&self.path).context("read failed")?;
-        let text = std::str::from_utf8(&bytes).context("not valid UTF-8")?;
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        serde_json::from_str(text).context("invalid JSON")
-    }
-
     /// Writes `settings` atomically and remembers the file stamp so it isn't reloaded.
     pub fn save(&mut self, settings: &Settings) -> io::Result<()> {
         if let Some(dir) = self.path.parent() {
@@ -144,7 +167,10 @@ impl SettingsStore {
         let mut tmp = self.path.clone().into_os_string();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
-        fs::write(&tmp, json)?;
+        if let Err(e) = fs::write(&tmp, json) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         if let Err(e) = fs::rename(&tmp, &self.path) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
@@ -152,6 +178,7 @@ impl SettingsStore {
         self.seen = fs::metadata(&self.path).ok().and_then(|m| stamp_of(&m));
         self.primed = true;
         self.bad = None;
+        self.io_error = None;
         self.current = settings.clone();
         Ok(())
     }
@@ -245,5 +272,62 @@ mod tests {
         store.save(&wanted).unwrap();
         assert_eq!(store.load_if_changed(), None);
         assert_eq!(store.current(), &wanted);
+    }
+
+    #[test]
+    fn recovers_after_bad_json_is_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, "{\"show_branch\": false}").unwrap();
+        let mut store = store_in(&dir);
+        store.load_if_changed().unwrap();
+        fs::write(&path, "{ broken").unwrap();
+        assert_eq!(store.load_if_changed(), None);
+        fs::write(&path, "{\"show_shell\": false, \"show_timer\": false}").unwrap();
+        let fixed = store.load_if_changed().unwrap();
+        assert!(!fixed.show_shell && fixed.show_branch);
+    }
+
+    #[test]
+    fn save_over_existing_file_is_not_reported_as_change() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("settings.json"), "{}").unwrap();
+        let mut store = store_in(&dir);
+        store.load_if_changed().unwrap();
+        let wanted = Settings {
+            folder: FolderMode::Name,
+            ..Settings::default()
+        };
+        store.save(&wanted).unwrap();
+        assert_eq!(store.load_if_changed(), None);
+        assert_eq!(store.current(), &wanted);
+    }
+
+    #[test]
+    fn external_edit_after_own_save_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut store = store_in(&dir);
+        store.save(&Settings::default()).unwrap();
+        fs::write(&path, "{\"enabled\": false}").unwrap();
+        let edited = store.load_if_changed().unwrap();
+        assert!(!edited.enabled);
+    }
+
+    #[test]
+    fn unreadable_path_is_retried_not_marked_bad() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the file should be: stat works, read fails.
+        let path = dir.path().join("settings.json");
+        fs::create_dir(&path).unwrap();
+        let mut store = store_in(&dir);
+        assert_eq!(store.load_if_changed(), None);
+        assert_eq!(store.load_if_changed(), None);
+        assert!(store.bad.is_none());
+        assert!(store.io_error.is_some());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "{\"enabled\": false}").unwrap();
+        assert!(store.load_if_changed().is_some());
+        assert!(store.io_error.is_none());
     }
 }
