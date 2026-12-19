@@ -73,6 +73,18 @@ mod tests {
     }
 
     #[test]
+    fn git_branch_follows_relative_gitdir_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("main/.git/worktrees/wt");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("HEAD"), "ref: refs/heads/rel-branch\n").unwrap();
+        let wt = dir.path().join("wt");
+        fs::create_dir(&wt).unwrap();
+        fs::write(wt.join(".git"), "gitdir: ../main/.git/worktrees/wt\n").unwrap();
+        assert_eq!(git_branch(&wt), "rel-branch");
+    }
+
+    #[test]
     fn git_branch_walks_up_to_parent() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join(".git")).unwrap();
