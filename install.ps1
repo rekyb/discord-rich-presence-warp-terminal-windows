@@ -1,22 +1,27 @@
 <#
 .SYNOPSIS
-  Set up Warp Discord Rich Presence on Windows.
+  Build and set up Warp Discord Rich Presence on Windows.
 .EXAMPLE
   .\install.ps1 -ClientId 123456789012345678 -ProfileHook -Autostart
+.EXAMPLE
+  .\install.ps1 -Autostart      # rebuild and reuse the ID from the existing shortcut
 .EXAMPLE
   .\install.ps1 -Uninstall
 #>
 param(
-    [string]$ClientId,      # Discord Application ID (needed for -Autostart)
+    [string]$ClientId,      # Discord Application ID (needed for -Autostart; reused from the shortcut if omitted)
     [switch]$ProfileHook,   # add the status writer to your PowerShell profile
-    [switch]$Autostart,     # start at login (Startup folder shortcut, no console window)
-    [switch]$Uninstall      # remove the profile line and the Startup shortcut
+    [switch]$Autostart,     # build, start at login (Startup folder shortcut) and start now
+    [switch]$Uninstall      # remove the profile line, the Startup shortcut and .venv
 )
 $ErrorActionPreference = 'Stop'
 $repo     = $PSScriptRoot
+$exe      = Join-Path $repo 'target\release\warp-rpc.exe'
 $hook     = Join-Path $repo 'shell\warp_rpc.ps1'
 $hookLine = ". `"$hook`"  # warp-discord-presence"
 $shortcut = Join-Path ([Environment]::GetFolderPath('Startup')) 'Warp Discord Presence.lnk'
+$log      = Join-Path $env:LOCALAPPDATA 'warp_rpc\warp_rpc.log'
+$utf8     = New-Object System.Text.UTF8Encoding($true)
 # Both Windows PowerShell 5.1 and pwsh 7 profiles, so the hook works in whichever Warp launches
 $docs     = [Environment]::GetFolderPath('MyDocuments')
 $profiles = @(
@@ -24,32 +29,31 @@ $profiles = @(
     (Join-Path $docs 'PowerShell\Microsoft.PowerShell_profile.ps1')
 )
 
+# Stops warp-rpc.exe and any old Python instance (pythonw running the retired script).
+function Stop-Presence {
+    Get-Process -Name 'warp-rpc' -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" |
+        Where-Object { $_.CommandLine -like '*warp_discord_presence.py*' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+}
+
 if ($Uninstall) {
     foreach ($p in $profiles) {
         if (Test-Path $p) {
-            $kept = Get-Content $p | Where-Object { $_ -notmatch '# warp-discord-presence$' }
-            Set-Content -Path $p -Value $kept -Encoding UTF8
+            $kept = @(Get-Content $p | Where-Object { $_ -notmatch '# warp-discord-presence$' })
+            [IO.File]::WriteAllLines($p, [string[]]$kept, $utf8)
         }
     }
     if (Test-Path $shortcut) { Remove-Item $shortcut }
-    Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" |
-        Where-Object { $_.CommandLine -like '*warp_discord_presence.py*' } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId }
-    Write-Host 'Removed profile hook and autostart shortcut.'
+    Stop-Presence
+    $venv = Join-Path $repo '.venv'
+    if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
+    Write-Host 'Removed profile hook, autostart shortcut and .venv; stopped running instances.'
+    Write-Host "Your settings in $env:APPDATA\warp_rpc were left alone."
     return
 }
 
-# 1) venv + dependencies
-$venvPy = Join-Path $repo '.venv\Scripts\python.exe'
-if (-not (Test-Path $venvPy)) {
-    Write-Host 'Creating .venv ...'
-    if (Get-Command py -ErrorAction SilentlyContinue) { py -3 -m venv (Join-Path $repo '.venv') }
-    else { python -m venv (Join-Path $repo '.venv') }
-}
-& $venvPy -m pip install --disable-pip-version-check -q -r (Join-Path $repo 'requirements.txt')
-Write-Host 'Dependencies installed.'
-
-# 2) profile hook
+# 1) profile hook
 if ($ProfileHook) {
     foreach ($p in $profiles) {
         New-Item -ItemType Directory -Force (Split-Path $p) | Out-Null
@@ -65,16 +69,32 @@ if ($ProfileHook) {
     }
 }
 
-# 3) autostart
+# 2) build and autostart
 if ($Autostart) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw 'cargo was not found. Install Rust from https://rustup.rs and open a new terminal.'
+    }
+    # Reuse the ID from the existing shortcut when -ClientId is left out (never printed)
+    if (-not $ClientId -and (Test-Path $shortcut)) {
+        $old = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).Arguments
+        if ($old -match '--client-id\s+(\d+)') { $ClientId = $Matches[1] }
+    }
     if ($ClientId -notmatch '^\d+$') { throw 'Pass -ClientId <your Discord Application ID> with -Autostart.' }
-    $pyw = Join-Path $repo '.venv\Scripts\pythonw.exe'
+
+    Stop-Presence
+    Write-Host 'Building (cargo build --release --locked) ...'
+    Push-Location $repo
+    try {
+        cargo build --release --locked
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)." }
+    } finally { Pop-Location }
+
     $ws  = New-Object -ComObject WScript.Shell
     $lnk = $ws.CreateShortcut($shortcut)
-    $lnk.TargetPath       = $pyw
-    $lnk.Arguments        = "`"$(Join-Path $repo 'warp_discord_presence.py')`" --client-id $ClientId"
+    $lnk.TargetPath       = $exe
+    $lnk.Arguments        = "--client-id $ClientId"
     $lnk.WorkingDirectory = $repo
     $lnk.Save()
-    Start-Process -FilePath $pyw -ArgumentList $lnk.Arguments -WorkingDirectory $repo
-    Write-Host "Autostart shortcut created and started. Log: $env:LOCALAPPDATA\warp_rpc\warp_rpc.log"
+    Start-Process -FilePath $exe -ArgumentList "--client-id $ClientId" -WorkingDirectory $repo
+    Write-Host "Autostart shortcut created and started. Log: $log"
 }

@@ -19,12 +19,12 @@ Show your **Warp Terminal** activity on Discord with custom text, icons, buttons
 
 ## Quick start
 
-Requires Python 3.9+ and the Discord desktop app.
+Requires [Rust](https://rustup.rs) (rustup) and the Discord desktop app.
 
 ```powershell
 # 1) Create a Discord application (below) and copy its Application ID
 
-# 2) Install: venv + deps, PowerShell profile hook, start at login
+# 2) Install: build, PowerShell profile hook, start at login
 .\install.ps1 -ClientId 123456789012345678 -ProfileHook -Autostart
 
 # 3) Open a new Warp tab
@@ -34,10 +34,10 @@ To try it in the foreground first:
 
 ```powershell
 .\install.ps1 -ProfileHook
-.\.venv\Scripts\python.exe warp_discord_presence.py --client-id 123456789012345678
+cargo run --release -- --client-id 123456789012345678
 ```
 
-`--dry-run` prints what would be sent without touching Discord.
+`--dry-run` prints what would be sent without touching Discord. `warp-rpc` runs as a tray icon; see [Tray menu](#tray-menu).
 
 **Discord settings:** User Settings → Activity Privacy → enable *Share your detected activities with others*. If Warp appears under Registered Games, remove it, otherwise Game Detection shows "Playing Warp" instead of the Rich Presence.
 
@@ -50,11 +50,11 @@ To try it in the foreground first:
    * `powershell`: small icon for PowerShell / pwsh
    * `bash`, `zsh`, `fish`: small shell icons (`icon/bash.png`, `icon/zsh.png` included)
 
-New assets can take a few minutes to show up. Shells without an uploaded icon just get no small icon; edit `SMALL_IMAGES` in the script to change the mapping.
+New assets can take a few minutes to show up. Shells without an uploaded icon just get no small icon; the shell-to-icon mapping lives in `src/presence.rs`.
 
 ## Shell hooks
 
-The script learns your current folder from `%LOCALAPPDATA%\warp_rpc\status.json`, which a small hook writes whenever you change folders. Without a hook it still works, but shows only the shell name and no folder or branch.
+`warp-rpc` learns your current folder from `%LOCALAPPDATA%\warp_rpc\status.json`, which a small hook writes whenever you change folders. Without a hook it still works, but shows only the shell name and no folder or branch.
 
 **PowerShell** (`install.ps1 -ProfileHook` does this): add to `$PROFILE`
 
@@ -104,48 +104,97 @@ Create `%APPDATA%\warp_rpc\focus.json` (see `examples/focus.json`):
 * `match` supports `~` and glob `*`; matching is case‑insensitive and `/` or `\` both work. The first matching rule wins.
 * Re‑read every cycle, so no restart is needed. Override the location with the `FOCUS_CFG` env var.
 
+## Tray menu
+
+`warp-rpc.exe` lives in the notification area. Right-click the icon:
+
+* **Pause presence**: clears the card and stops updating until unchecked.
+* **Folder**: *Full path*, *Folder name only* or *Hidden* for the folder shown on the card.
+* **Show git branch**: show or hide the branch.
+* **Show shell**: show or hide the shell name (and its small icon).
+* **Show timer**: show or hide the elapsed timer.
+* **Show Warp button**: show or hide the Warp button.
+* **Edit hidden folders鈥?*: opens `settings.json` in Notepad.
+* **Open log**: opens `warp_rpc.log`.
+* **Quit**: stops `warp-rpc`.
+
+## Privacy settings (settings.json)
+
+The tray saves your choices to `%APPDATA%\warp_rpc\settings.json`. You can also edit it by hand; it is re-read automatically, and a file with bad JSON is ignored (the last good settings stay).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | `false` pauses presence |
+| `folder` | `"full"` | `"full"`, `"name"` or `"hidden"` |
+| `show_branch` | `true` | show the git branch |
+| `show_shell` | `true` | show the shell name and icon |
+| `show_timer` | `true` | show the elapsed timer |
+| `show_button` | `true` | show the Warp button |
+| `hidden_folders` | `[]` | folder patterns to hide (see below) |
+| `hidden_text` | `"Working on something private"` | text shown instead of a hidden folder |
+
+```json
+{
+  "folder": "name",
+  "hidden_folders": ["~/work/*", "D:/company/secret"],
+  "hidden_text": "Working on something private"
+}
+```
+
+A pattern hides that folder **and everything inside it**. In a hidden folder the folder and branch are hidden while `hidden_text` is shown. Patterns use the same `~` and glob `*` syntax as focus rules. Hidden folders always win over focus rules.
+
 ## Run at login
 
-`install.ps1 -ClientId <id> -Autostart` puts a shortcut in your Startup folder (`shell:startup`) that runs the script with `pythonw.exe` (no console window) and starts it right away. No admin rights needed.
+`install.ps1 -Autostart` builds the app (`cargo build --release --locked`), puts a shortcut in your Startup folder (`shell:startup`) that runs `target\release\warp-rpc.exe --client-id <id>`, and starts it right away. Leave out `-ClientId` to reuse the ID from the existing shortcut. No admin rights needed. It also stops a running copy first, including the old Python version.
 
 * Log: `%LOCALAPPDATA%\warp_rpc\warp_rpc.log`
-* Stop: end `pythonw.exe` in Task Manager
-* Remove everything: `.\install.ps1 -Uninstall`
+* Stop: **Quit** in the tray menu
+* Remove everything: `.\install.ps1 -Uninstall` (your `%APPDATA%\warp_rpc` settings are kept)
 
 ## Configuration
 
 | Setting | Where | Default |
 |---|---|---|
 | Application ID | `--client-id` or `DISCORD_CLIENT_ID` | (required) |
+| Privacy and display switches | tray menu or `settings.json` | see above |
 | Status file | `RPC_STATUS_FILE` | `%LOCALAPPDATA%\warp_rpc\status.json` |
 | Focus rules | `FOCUS_CFG` | `%APPDATA%\warp_rpc\focus.json` |
-| Warp process name(s) | `WARP_EXE_NAMES` (comma‑separated) | `warp.exe` |
-| Poll interval, texts, buttons, icon map | constants at the top of `warp_discord_presence.py` | 5 s |
+| Warp process name(s) | `WARP_EXE_NAMES` (comma鈥憇eparated) | `warp.exe` |
+| Poll interval | fixed | 5 s |
 
-Buttons: max 2, http/https only. Discord rate‑limits updates, so the script only sends when something changed.
+Buttons: max 2, http/https only. Discord rate鈥憀imits updates, so `warp-rpc` only sends when something changed.
 
 ## Troubleshooting
 
 * **Shows "Playing Warp" with no details**: that's Game Detection. Remove Warp from Registered Games and restart Discord.
 * **"Discord rejected Application ID"**: copy the *Application ID* (not the public key) from the Developer Portal.
-* **No folder shown**: check the hook is loaded (`Get-Command Update-WarpRpcStatus`) and that `status.json` changes when you `cd`.
+* **No folder shown**: check the hook is loaded (`Get-Command Update-WarpRpcStatus`) and that `status.json` changes when you `cd`. Also check the tray's Folder setting isn't *Hidden*.
 * **Icon missing**: the asset key must match exactly and be lowercase; allow a few minutes, then restart Discord.
 * **Nothing happens at login**: check the log file above. Discord must be the desktop app, not the browser.
-* **Debug**: run in a terminal with `--dry-run` to see exactly what would be sent.
+* **Debug**: quit the tray app, then run `target\release\warp-rpc.exe --dry-run --client-id <id>` in a terminal to see exactly what would be sent.
 
 ## Project structure
 
 ```
-├─ warp_discord_presence.py   main script
-├─ install.ps1                venv, profile hook, autostart, uninstall
-├─ shell/
-│  ├─ warp_rpc.ps1            PowerShell status writer
-│  └─ warp_rpc.bash           Git Bash / WSL status writer
-├─ examples/focus.json
-├─ icon/                      warp, bash, zsh asset images
-└─ requirements.txt
+鈹溾攢 Cargo.toml, Cargo.lock
+鈹溾攢 src/
+鈹? 鈹溾攢 main.rs                 startup and command line
+鈹? 鈹溾攢 daemon.rs               presence loop and Discord connection
+鈹? 鈹溾攢 presence.rs             builds the card text
+鈹? 鈹溾攢 focus.rs                focus rules
+鈹? 鈹溾攢 settings.rs             settings.json
+鈹? 鈹溾攢 tray.rs                 tray icon and menu
+鈹? 鈹溾攢 procs.rs                Warp process detection
+鈹? 鈹溾攢 status.rs, git.rs       shell status file, git branch
+鈹? 鈹溾攢 paths.rs, logging.rs    file locations, log file
+鈹? 鈹斺攢 single_instance.rs, win.rs   single-instance mutex, Win32 calls
+鈹溾攢 install.ps1                build, profile hook, autostart, uninstall
+鈹溾攢 shell/
+鈹? 鈹溾攢 warp_rpc.ps1            PowerShell status writer
+鈹? 鈹斺攢 warp_rpc.bash           Git Bash / WSL status writer
+鈹溾攢 examples/focus.json
+鈹斺攢 icon/                      warp, bash, zsh asset images
 ```
-
 ## Security & TOS
 
 * No client modification and no self‑botting; uses public desktop IPC.
@@ -158,4 +207,4 @@ MIT. See [LICENSE](./LICENSE).
 ## Acknowledgments
 
 * Original macOS version by [NSTTivana](https://github.com/NSTTivana/Discord-Rich-Presence-Warp-Terminal-macOS)
-* [`pypresence`](https://github.com/qwertyquerty/pypresence)
+* [`discord-rich-presence`](https://github.com/vionya/discord-rich-presence) and [`tray-icon`](https://github.com/tauri-apps/tray-icon) (the earlier Python version used `pypresence`, which is no longer needed)

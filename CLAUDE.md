@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Guidance for working in this repo. The project is being rewritten from Python into a single Rust tray app, `warp-rpc.exe`. The Python script (`warp_discord_presence.py`) stays as the reference for behavior until the Rust build replaces it at login.
+Guidance for working in this repo. The project is a single Rust tray app, `warp-rpc.exe`.
 
 ## Project rules
 
