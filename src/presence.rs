@@ -194,7 +194,9 @@ pub fn build_card(input: &CardInput<'_>, s: &Settings, timer: &mut Timer, now: i
     };
     let mut rule_buttons: &[crate::focus::FocusButton] = &[];
 
-    if let Some(rule) = input.rule {
+    // In a hidden folder the rule's texts, images and buttons may name the project, so none
+    // of them is used; the rule still drives the timer below.
+    if let Some(rule) = input.rule.filter(|_| !hidden_folder) {
         let vars = Vars {
             cwd: (!cwd_hidden).then_some(cwd),
             cwd_short: folder.as_deref().filter(|_| !folder_hidden),
@@ -205,11 +207,7 @@ pub fn build_card(input: &CardInput<'_>, s: &Settings, timer: &mut Timer, now: i
             details = text;
         }
         if let Some(text) = rule.state.as_deref().and_then(|t| vars.render(t)) {
-            state = if hidden_folder && !s.hidden_text.is_empty() {
-                format!("{text} • {}", s.hidden_text)
-            } else {
-                text
-            };
+            state = text;
         }
         if let Some(v) = non_empty(rule.large_image.as_deref()) {
             v.clone_into(&mut card.large_image);
@@ -224,7 +222,7 @@ pub fn build_card(input: &CardInput<'_>, s: &Settings, timer: &mut Timer, now: i
             );
             card.small_image = Some((img.to_owned(), text));
         }
-        // A rule's button URL may point at the project, so hidden folder modes never use it.
+        // A rule's button URL may point at the project, so a hidden folder mode never uses it.
         if !folder_hidden {
             rule_buttons = &rule.buttons;
         }
@@ -420,7 +418,6 @@ mod tests {
             label: "Repo".to_owned(),
             url: "https://example.com/acme".to_owned(),
         }];
-        rule.large_image = Some("custom".to_owned());
         let c = card(
             &st,
             "main",
@@ -430,8 +427,15 @@ mod tests {
         );
         assert!(!c.state.contains("acme") && !c.state.contains("main"));
         assert!(c.state.contains("Working on something private"));
-        assert_eq!(c.large_image, "custom");
         assert_eq!(c.buttons[0].1, "https://warp.dev");
+
+        // Global Hidden folder mode: the template names a hidden variable and falls back.
+        let hidden_mode = Settings {
+            folder: FolderMode::Hidden,
+            ..Settings::default()
+        };
+        let c = card(&st, "main", Some(&rule), Privacy::Visible, &hidden_mode);
+        assert_eq!(c.state, "Using PWSH • On Warp");
 
         // Visible folder with branch hidden: only the branch template falls back.
         let s = Settings {
@@ -486,7 +490,61 @@ mod tests {
         assert_eq!(c.state, "Using PWSH • On Warp");
         let rule = rule_with_state("static");
         let c = card(&st, "main", Some(&rule), Privacy::HiddenFolder, &s);
-        assert_eq!(c.state, "static");
+        assert_eq!(c.state, "Using PWSH • On Warp");
+    }
+
+    #[test]
+    fn hidden_folder_ignores_all_rule_fields() {
+        let rule = FocusRule {
+            name: "acme".to_owned(),
+            details: Some("Acme details".to_owned()),
+            state: Some("Acme state".to_owned()),
+            large_image: Some("acme_large".to_owned()),
+            large_text: Some("Acme large text".to_owned()),
+            small_image: Some("acme_small".to_owned()),
+            small_text: Some("Acme small text".to_owned()),
+            buttons: vec![FocusButton {
+                label: "Acme repo".to_owned(),
+                url: "https://example.com/acme".to_owned(),
+            }],
+            reset_timer_on_enter: true,
+            ..FocusRule::default()
+        };
+        let st = status(r"C:\clients\acme", "pwsh");
+        let with_rule = card(
+            &st,
+            "main",
+            Some(&rule),
+            Privacy::HiddenFolder,
+            &Settings::default(),
+        );
+        let without = card(
+            &st,
+            "main",
+            None,
+            Privacy::HiddenFolder,
+            &Settings::default(),
+        );
+        assert_eq!(with_rule, without);
+        let shown = format!("{with_rule:?}").to_lowercase();
+        assert!(!shown.contains("acme"), "{shown}");
+
+        // The rule still drives the timer: entering it restarts the clock.
+        let mut timer = Timer::default();
+        let input = |rule| CardInput {
+            status: &st,
+            detected_shell: "",
+            branch: "main",
+            rule,
+            privacy: Privacy::HiddenFolder,
+            home: HOME,
+        };
+        let s = Settings::default();
+        assert_eq!(build_card(&input(None), &s, &mut timer, 10).start, Some(10));
+        assert_eq!(
+            build_card(&input(Some(&rule)), &s, &mut timer, 20).start,
+            Some(20)
+        );
     }
 
     #[test]

@@ -26,12 +26,15 @@ use crate::{
 
 const CHECK_EVERY: Duration = Duration::from_secs(5);
 const SLEEP_SLICE: Duration = Duration::from_millis(250);
+/// Seconds after which an unchanged card is sent again, in case Discord reloaded unseen.
+const RESEND_EVERY: i64 = 60;
 
 /// What the loop was told last, so unchanged cards are not resent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Last {
     Nothing,
-    Sent(Card),
+    /// The card and the Unix second it was sent.
+    Sent(Card, i64),
     Cleared,
 }
 
@@ -55,13 +58,14 @@ pub struct RunOptions {
     pub stop: Arc<AtomicBool>,
 }
 
-/// Decides this tick's action from the scan, settings, card and connection state.
+/// Decides this tick's action from the scan, settings, card, connection state and clock.
 pub fn next_action(
     scan: &Scan,
     enabled: bool,
     card: Option<&Card>,
     connected: bool,
     last: &Last,
+    now: i64,
 ) -> Action {
     if !scan.discord_up {
         return if connected {
@@ -75,15 +79,16 @@ pub fn next_action(
     }
     if !scan.warp_up || !enabled {
         // Clear only what this connection actually showed.
-        return if matches!(last, Last::Sent(_)) {
+        return if matches!(last, Last::Sent(..)) {
             Action::Clear
         } else {
             Action::Wait
         };
     }
-    match card {
-        Some(c) if *last != Last::Sent(c.clone()) => Action::Send(c.clone()),
-        _ => Action::Wait,
+    match (card, last) {
+        (Some(c), Last::Sent(sent, at)) if c == sent && now - at < RESEND_EVERY => Action::Wait,
+        (Some(c), _) => Action::Send(c.clone()),
+        (None, _) => Action::Wait,
     }
 }
 
@@ -165,6 +170,10 @@ struct Link<R: Rpc> {
     client: Option<R>,
     last: Last,
     last_connect_error: Option<String>,
+    /// Whether a card has been sent on the current connection.
+    sent_on_connection: bool,
+    /// Whether the wrong-Application-ID hint has been logged.
+    id_hint_logged: bool,
 }
 
 impl<R: Rpc> Link<R> {
@@ -174,6 +183,8 @@ impl<R: Rpc> Link<R> {
             client: None,
             last: Last::Nothing,
             last_connect_error: None,
+            sent_on_connection: false,
+            id_hint_logged: false,
         }
     }
 
@@ -195,6 +206,7 @@ impl<R: Rpc> Link<R> {
             Ok(()) => {
                 log::info!("[+] Connected to Discord RPC");
                 self.last_connect_error = None;
+                self.sent_on_connection = false;
                 self.client = Some(client);
             }
             Err(msg) => {
@@ -207,11 +219,11 @@ impl<R: Rpc> Link<R> {
     }
 
     /// Runs one tick's actions; a fresh connection sends its card in the same tick.
-    fn sync(&mut self, scan: &Scan, enabled: bool, build: &mut dyn FnMut() -> Card) {
+    fn sync(&mut self, scan: &Scan, enabled: bool, now: i64, build: &mut dyn FnMut() -> Card) {
         loop {
             let connected = self.client.is_some();
             let card = (scan.discord_up && scan.warp_up && enabled && connected).then(&mut *build);
-            match next_action(scan, enabled, card.as_ref(), connected, &self.last) {
+            match next_action(scan, enabled, card.as_ref(), connected, &self.last, now) {
                 Action::Connect => {
                     self.connect();
                     if self.client.is_none() {
@@ -230,10 +242,24 @@ impl<R: Rpc> Link<R> {
                     };
                     match client.send(&card) {
                         Ok(()) => {
-                            log::info!("[*] Updated: {} | {}", card.details, card.state);
-                            self.last = Last::Sent(card);
+                            // A periodic resend of the same card is not news.
+                            if !matches!(&self.last, Last::Sent(sent, _) if *sent == card) {
+                                log::info!("[*] Updated: {} | {}", card.details, card.state);
+                            }
+                            self.sent_on_connection = true;
+                            self.last = Last::Sent(card, now);
                         }
-                        Err(e) => self.fail(&e),
+                        Err(e) => {
+                            let first_send = !self.sent_on_connection;
+                            self.fail(&e);
+                            if first_send && !self.id_hint_logged {
+                                log::info!(
+                                    "[!] Discord dropped the first update after connecting; \
+                                     if this repeats, check the Application ID"
+                                );
+                                self.id_hint_logged = true;
+                            }
+                        }
                     }
                     return;
                 }
@@ -260,7 +286,7 @@ impl<R: Rpc> Link<R> {
     }
 
     fn shutdown(&mut self) {
-        if let (Some(client), Last::Sent(_)) = (self.client.as_mut(), &self.last) {
+        if let (Some(client), Last::Sent(..)) = (self.client.as_mut(), &self.last) {
             let _ = client.clear();
         }
         self.drop_client();
@@ -282,11 +308,11 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn new(opts: RunOptions, shared: Arc<Mutex<Settings>>) -> Self {
+    fn new(opts: RunOptions, settings_store: SettingsStore, shared: Arc<Mutex<Settings>>) -> Self {
         Self {
             opts,
             shared,
-            settings_store: SettingsStore::new(paths::settings_file()),
+            settings_store,
             status: StatusReader::new(paths::status_file()),
             focus: FocusStore::new(paths::focus_file()),
             timer: Timer::default(),
@@ -299,19 +325,16 @@ impl Daemon {
 
     /// Picks up settings-file edits, publishes them to the tray, and returns a copy.
     fn refresh_settings(&mut self, notify: &impl Fn()) -> Settings {
-        let changed = self.settings_store.load_if_changed();
-        let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(s) = changed {
-            *guard = s;
-            drop(guard);
+        if self.settings_store.refresh() {
+            *self.shared.lock().unwrap_or_else(PoisonError::into_inner) =
+                self.settings_store.effective();
+            // Also sent when only the file error changed, so the tray tooltip follows.
             notify();
-            return self
-                .shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
         }
-        guard.clone()
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn privacy(&mut self, settings: &Settings, cwd: &str) -> Privacy {
@@ -357,6 +380,10 @@ impl Daemon {
         self.scan_failed = false;
 
         if self.opts.dry_run {
+            if !settings.enabled {
+                log::info!("[dry-run] paused");
+                return;
+            }
             let card = scan.warp_up.then(|| self.build(&scan, &settings));
             log::info!(
                 "[dry-run] discord={} warp={} -> {card:?}",
@@ -367,7 +394,7 @@ impl Daemon {
         }
 
         // Built lazily: building advances the elapsed timer.
-        link.sync(&scan, settings.enabled, &mut || {
+        link.sync(&scan, settings.enabled, unix_now(), &mut || {
             self.build(&scan, &settings)
         });
     }
@@ -383,6 +410,7 @@ impl Daemon {
 )]
 pub fn run(
     opts: RunOptions,
+    settings_store: SettingsStore,
     shared: Arc<Mutex<Settings>>,
     notify: impl Fn(),
 ) -> anyhow::Result<()> {
@@ -390,7 +418,7 @@ pub fn run(
     let stop = Arc::clone(&opts.stop);
     let client_id = opts.client_id.clone();
     let mut link = Link::new(Box::new(move || Ipc(DiscordIpcClient::new(&client_id))));
-    let mut daemon = Daemon::new(opts, shared);
+    let mut daemon = Daemon::new(opts, settings_store, shared);
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -431,19 +459,19 @@ mod tests {
     #[test]
     fn paused_clears_once() {
         let c = card("a");
-        let first = next_action(&up(), false, Some(&c), true, &Last::Sent(c.clone()));
+        let first = next_action(&up(), false, Some(&c), true, &Last::Sent(c.clone(), 0), 0);
         assert_eq!(first, Action::Clear);
-        let second = next_action(&up(), false, Some(&c), true, &Last::Cleared);
+        let second = next_action(&up(), false, Some(&c), true, &Last::Cleared, 0);
         assert_eq!(second, Action::Wait);
     }
 
     #[test]
     fn unchanged_card_is_not_resent() {
         let c = card("a");
-        let same = next_action(&up(), true, Some(&c), true, &Last::Sent(c.clone()));
+        let same = next_action(&up(), true, Some(&c), true, &Last::Sent(c.clone(), 0), 0);
         assert_eq!(same, Action::Wait);
         let other = card("b");
-        let changed = next_action(&up(), true, Some(&other), true, &Last::Sent(c));
+        let changed = next_action(&up(), true, Some(&other), true, &Last::Sent(c, 0), 0);
         assert_eq!(changed, Action::Send(other));
     }
 
@@ -456,20 +484,20 @@ mod tests {
             ..up()
         };
         assert_eq!(
-            next_action(&gone, true, Some(&c), true, &Last::Sent(c.clone())),
+            next_action(&gone, true, Some(&c), true, &Last::Sent(c.clone(), 0), 0),
             Action::Disconnect
         );
         // ...then reconnect once it is back, and the reset `last` forces a resend.
         assert_eq!(
-            next_action(&up(), true, Some(&c), false, &Last::Nothing),
+            next_action(&up(), true, Some(&c), false, &Last::Nothing, 0),
             Action::Connect
         );
         assert_eq!(
-            next_action(&up(), true, Some(&c), true, &Last::Nothing),
+            next_action(&up(), true, Some(&c), true, &Last::Nothing, 0),
             Action::Send(c)
         );
         assert_eq!(
-            next_action(&gone, true, None, false, &Last::Nothing),
+            next_action(&gone, true, None, false, &Last::Nothing, 0),
             Action::Wait
         );
     }
@@ -509,21 +537,21 @@ mod tests {
     #[test]
     fn connect_and_send_in_one_tick() {
         let (mut link, calls) = link();
-        link.sync(&up(), true, &mut || card("a"));
+        link.sync(&up(), true, 0, &mut || card("a"));
         assert_eq!(*calls.borrow(), ["connect", "send a"]);
     }
 
     #[test]
     fn warp_back_after_clear_sends_again() {
         let (mut link, calls) = link();
-        link.sync(&up(), true, &mut || card("a"));
+        link.sync(&up(), true, 0, &mut || card("a"));
         let warp_down = Scan {
             warp_up: false,
             ..up()
         };
-        link.sync(&warp_down, true, &mut || card("a"));
-        link.sync(&warp_down, true, &mut || card("a"));
-        link.sync(&up(), true, &mut || card("a"));
+        link.sync(&warp_down, true, 0, &mut || card("a"));
+        link.sync(&warp_down, true, 0, &mut || card("a"));
+        link.sync(&up(), true, 0, &mut || card("a"));
         assert_eq!(*calls.borrow(), ["connect", "send a", "clear", "send a"]);
     }
 
@@ -534,7 +562,31 @@ mod tests {
             warp_up: false,
             ..up()
         };
-        link.sync(&warp_down, true, &mut || card("a"));
+        link.sync(&warp_down, true, 0, &mut || card("a"));
         assert_eq!(*calls.borrow(), ["connect"]);
+    }
+
+    #[test]
+    fn unchanged_card_is_resent_every_minute() {
+        let c = card("a");
+        let sent = Last::Sent(c.clone(), 100);
+        assert_eq!(
+            next_action(&up(), true, Some(&c), true, &sent, 159),
+            Action::Wait
+        );
+        assert_eq!(
+            next_action(&up(), true, Some(&c), true, &sent, 160),
+            Action::Send(c)
+        );
+    }
+
+    #[test]
+    fn link_resends_after_a_minute() {
+        let (mut link, calls) = link();
+        link.sync(&up(), true, 0, &mut || card("a"));
+        link.sync(&up(), true, 30, &mut || card("a"));
+        link.sync(&up(), true, 60, &mut || card("a"));
+        link.sync(&up(), true, 65, &mut || card("a"));
+        assert_eq!(*calls.borrow(), ["connect", "send a", "send a"]);
     }
 }

@@ -22,7 +22,7 @@ use std::{
 use anyhow::Context;
 use clap::Parser;
 
-use settings::SettingsStore;
+use settings::{Reporting, SettingsStore};
 
 /// Command-line flags.
 #[derive(Debug, Parser)]
@@ -34,17 +34,27 @@ struct Cli {
     /// Print what would be shown instead of talking to Discord.
     #[arg(long)]
     dry_run: bool,
-    /// Update once and exit.
+    /// With --dry-run: print one update and exit.
     #[arg(long)]
     once: bool,
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    if cli.dry_run {
+    // A lone --once is refused below; let that message reach the terminal too.
+    let console = cli.dry_run || cli.once;
+    if console {
         win::attach_parent_console();
     }
-    logging::init(cli.dry_run)?;
+    logging::init(console)?;
+    // Release builds abort on panic; leave a trace in the log first.
+    std::panic::set_hook(Box::new(|info| log::info!("[!] Panic: {info}")));
+    if cli.once && !cli.dry_run {
+        log::info!(
+            "[!] --once only works with --dry-run (a single live update would be cleared on exit)"
+        );
+        std::process::exit(2);
+    }
     // Held until exit; dry runs may sit beside the live copy.
     let _instance = if cli.dry_run {
         None
@@ -69,13 +79,16 @@ fn main() -> anyhow::Result<()> {
         once: cli.once,
         stop: Arc::clone(&stop),
     };
-    // Start from the real settings so the tray's first check marks are right.
-    let mut store = SettingsStore::new(paths::settings_file());
-    store.load_if_changed();
-    let shared = Arc::new(Mutex::new(store.current().clone()));
-    if cli.dry_run || cli.once {
-        return daemon::run(opts, shared, || {});
+    // Start from the real settings so the tray's first check marks are right. A bad file is
+    // logged here; the daemon's copy has already seen it and the tray's copy stays quiet.
+    let mut store = SettingsStore::new(paths::settings_file(), Reporting::Log);
+    store.refresh();
+    let shared = Arc::new(Mutex::new(store.effective()));
+    if cli.dry_run {
+        return daemon::run(opts, store, shared, || {});
     }
+    let daemon_store = store.clone();
+    let store = store.with_reporting(Reporting::Quiet);
 
     let icon = tray::icon_image().context("can't decode the tray icon")?;
     let (event_loop, proxy) = tray::event_loop()?;
@@ -85,7 +98,7 @@ fn main() -> anyhow::Result<()> {
         .spawn(move || {
             // Dropped on return or unwind, so the tray always learns the loop ended.
             let _exit_notice = tray::DaemonExitNotice(proxy.clone());
-            daemon::run(opts, daemon_shared, move || {
+            daemon::run(opts, daemon_store, daemon_shared, move || {
                 let _ = proxy.send_event(tray::UserEvent::SettingsChanged);
             })
         })

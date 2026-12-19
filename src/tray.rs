@@ -65,13 +65,58 @@ pub fn apply_choice(settings: &Settings, choice: Choice) -> Settings {
     s
 }
 
-/// The tray tooltip, which says when the presence is paused.
-pub fn tooltip(settings: &Settings) -> String {
-    if settings.enabled {
+/// The tray tooltip, which says when settings.json is broken or the presence is paused.
+pub fn tooltip(settings: &Settings, file_error: Option<&str>) -> String {
+    if file_error.is_some() {
+        format!("{TOOLTIP} (settings.json has errors)")
+    } else if settings.enabled {
         TOOLTIP.to_owned()
     } else {
         format!("{TOOLTIP} (paused)")
     }
+}
+
+/// What a tray change did to the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeOutcome {
+    /// Saved to disk and published.
+    Saved,
+    /// Published, but writing the file failed.
+    NotSaved,
+    /// settings.json has errors, so nothing was changed.
+    Refused,
+}
+
+/// Applies a menu choice: refuses while the file is broken, else saves, then publishes.
+pub fn change_settings(
+    store: &mut SettingsStore,
+    shared: &Mutex<Settings>,
+    choice: Choice,
+) -> ChangeOutcome {
+    // Catch an edit the daemon hasn't picked up yet, so it isn't overwritten.
+    let edited = store.refresh();
+    if store.file_error().is_some() {
+        return ChangeOutcome::Refused;
+    }
+    let base = if edited {
+        store.effective()
+    } else {
+        shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    };
+    let next = apply_choice(&base, choice);
+    // Disk first: the daemon then reloads the same settings it is about to be handed.
+    let outcome = match store.save(&next) {
+        Ok(()) => ChangeOutcome::Saved,
+        Err(e) => {
+            log::info!("[!] Can't save {}: {e}", store.path().display());
+            ChangeOutcome::NotSaved
+        }
+    };
+    *shared.lock().unwrap_or_else(PoisonError::into_inner) = next;
+    outcome
 }
 
 /// Which check marks the menu shows for `settings`.
@@ -89,6 +134,8 @@ pub struct Marks {
     pub shell: bool,
     pub timer: bool,
     pub button: bool,
+    /// The branch item is greyed out while the folder (and so the branch) is hidden.
+    pub branch_enabled: bool,
 }
 
 impl Marks {
@@ -103,6 +150,7 @@ impl Marks {
             shell: settings.show_shell,
             timer: settings.show_timer,
             button: settings.show_button,
+            branch_enabled: settings.folder != FolderMode::Hidden,
         }
     }
 }
@@ -140,7 +188,7 @@ impl Items {
             folder_full: check("Full path", m.folder_full),
             folder_name: check("Folder name only", m.folder_name),
             folder_hidden: check("Hidden", m.folder_hidden),
-            branch: check("Show git branch", m.branch),
+            branch: CheckMenuItem::new("Show git branch", m.branch_enabled, m.branch, None),
             shell: check("Show shell", m.shell),
             timer: check("Show timer", m.timer),
             button: check("Show Warp button", m.button),
@@ -206,6 +254,7 @@ impl Items {
         self.folder_name.set_checked(m.folder_name);
         self.folder_hidden.set_checked(m.folder_hidden);
         self.branch.set_checked(m.branch);
+        self.branch.set_enabled(m.branch_enabled);
         self.shell.set_checked(m.shell);
         self.timer.set_checked(m.timer);
         self.button.set_checked(m.button);
@@ -249,6 +298,8 @@ struct App {
     icon: Option<IconImage>,
     /// Created at `StartCause::Init`; the icon disappears when this is dropped.
     ui: Option<(TrayIcon, Items)>,
+    /// Whether the "fix settings.json first" refusal was logged for the current error.
+    refusal_logged: bool,
     /// Why the tray couldn't be built, returned from `run`.
     failed: Option<anyhow::Error>,
 }
@@ -283,6 +334,7 @@ pub fn run(event_loop: EventLoop<UserEvent>, tray: Tray) -> anyhow::Result<()> {
         daemon: Some(tray.daemon),
         icon: Some(tray.icon),
         ui: None,
+        refusal_logged: false,
         failed: None,
     };
     let result = event_loop.run_app(&mut app);
@@ -312,45 +364,47 @@ impl App {
         let items = Items::new(&settings);
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(items.menu()?))
-            .with_tooltip(tooltip(&settings))
+            .with_tooltip(tooltip(&settings, self.store.file_error()))
             .with_icon(icon)
             .build()?;
         self.ui = Some((tray, items));
         Ok(())
     }
 
-    fn resync(&self) {
+    fn resync(&mut self) {
         let settings = self.settings();
+        if self.store.file_error().is_none() {
+            self.refusal_logged = false;
+        }
         if let Some((tray, items)) = &self.ui {
             items.sync(&settings);
-            if let Err(e) = tray.set_tooltip(Some(tooltip(&settings))) {
+            if let Err(e) = tray.set_tooltip(Some(tooltip(&settings, self.store.file_error()))) {
                 log::info!("[!] Can't set the tray tooltip: {e}");
             }
         }
     }
 
     fn change(&mut self, choice: Choice) {
-        // Catch an edit the daemon hasn't picked up yet, so it isn't overwritten.
-        let on_disk = self.store.load_if_changed();
-        let next = {
-            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(on_disk) = on_disk {
-                *guard = on_disk;
+        match change_settings(&mut self.store, &self.shared, choice) {
+            ChangeOutcome::Refused => {
+                if !self.refusal_logged {
+                    log::info!(
+                        "[!] settings.json has errors; fix it first (tray changes not saved)"
+                    );
+                    self.refusal_logged = true;
+                }
             }
-            *guard = apply_choice(&guard, choice);
-            guard.clone()
-        };
-        log::info!("[*] Tray: {choice:?}");
-        if let Err(e) = self.store.save(&next) {
-            log::info!("[!] Can't save {}: {e}", paths::settings_file().display());
+            ChangeOutcome::Saved | ChangeOutcome::NotSaved => {
+                log::info!("[*] Tray: {choice:?}");
+            }
         }
     }
 
     fn edit_hidden_folders(&mut self) {
         let path = paths::settings_file();
         if !path.exists() {
-            let current = self.settings();
-            if let Err(e) = self.store.save(&current) {
+            // A fresh file holds the defaults: an empty hidden_folders list to fill in.
+            if let Err(e) = self.store.save(&Settings::default()) {
                 log::info!("[!] Can't create {}: {e}", path.display());
                 return;
             }
@@ -400,7 +454,11 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::SettingsChanged => self.resync(),
+            UserEvent::SettingsChanged => {
+                // Only to learn whether the file has errors; the daemon publishes the settings.
+                self.store.refresh();
+                self.resync();
+            }
             UserEvent::DaemonExited => {
                 self.shutdown();
                 event_loop.exit();
@@ -482,9 +540,13 @@ mod tests {
     #[test]
     fn tooltip_says_when_paused() {
         let s = Settings::default();
-        assert_eq!(tooltip(&s), "Warp Discord Presence");
+        assert_eq!(tooltip(&s, None), "Warp Discord Presence");
         let paused = apply_choice(&s, Choice::TogglePause);
-        assert_eq!(tooltip(&paused), "Warp Discord Presence (paused)");
+        assert_eq!(tooltip(&paused, None), "Warp Discord Presence (paused)");
+        assert_eq!(
+            tooltip(&paused, Some("invalid JSON")),
+            "Warp Discord Presence (settings.json has errors)"
+        );
     }
 
     #[test]
@@ -521,7 +583,66 @@ mod tests {
                 shell: true,
                 timer: false,
                 button: true,
+                branch_enabled: true,
             }
         );
+    }
+
+    #[test]
+    fn branch_item_greyed_only_when_folder_hidden() {
+        for (mode, enabled) in [
+            (FolderMode::Full, true),
+            (FolderMode::Name, true),
+            (FolderMode::Hidden, false),
+        ] {
+            let s = Settings {
+                folder: mode,
+                ..Settings::default()
+            };
+            assert_eq!(Marks::of(&s).branch_enabled, enabled, "{mode:?}");
+        }
+    }
+
+    use crate::settings::Reporting;
+
+    fn primed_store(path: &Path) -> (SettingsStore, Mutex<Settings>) {
+        let mut store = SettingsStore::new(path.to_path_buf(), Reporting::Quiet);
+        store.refresh();
+        let shared = Mutex::new(store.effective());
+        (store, shared)
+    }
+
+    #[test]
+    fn bad_file_at_startup_refuses_tray_changes_and_stays_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let bad = b"{\"hidden_folders\": [\"C:\\clients\\acme\"]}";
+        std::fs::write(&path, bad).unwrap();
+        let (mut store, shared) = primed_store(&path);
+        assert!(!shared.lock().unwrap().enabled);
+
+        let outcome = change_settings(&mut store, &shared, Choice::TogglePause);
+        assert_eq!(outcome, ChangeOutcome::Refused);
+        assert_eq!(std::fs::read(&path).unwrap(), bad);
+        assert!(!shared.lock().unwrap().enabled);
+        assert!(!store.effective().enabled);
+    }
+
+    #[test]
+    fn tray_change_saves_once_the_file_is_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{ broken").unwrap();
+        let (mut store, shared) = primed_store(&path);
+        std::fs::write(&path, "{\"hidden_folders\": [\"C:/clients/acme\"]}").unwrap();
+
+        let outcome = change_settings(&mut store, &shared, Choice::ToggleTimer);
+        assert_eq!(outcome, ChangeOutcome::Saved);
+        let published = shared.lock().unwrap().clone();
+        assert!(published.enabled && !published.show_timer);
+        assert_eq!(published.hidden_folders, ["C:/clients/acme"]);
+        let mut fresh = SettingsStore::new(path, Reporting::Quiet);
+        fresh.refresh();
+        assert_eq!(fresh.effective(), published);
     }
 }

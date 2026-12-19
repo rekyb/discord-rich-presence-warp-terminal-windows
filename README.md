@@ -37,7 +37,7 @@ To try it in the foreground first:
 cargo run --release -- --client-id 123456789012345678
 ```
 
-`--dry-run` prints what would be sent without touching Discord. `warp-rpc` runs as a tray icon; see [Tray menu](#tray-menu).
+`--dry-run` prints what would be sent without touching Discord (`[dry-run] paused` while paused); add `--once` to print a single update and exit. `--once` only works together with `--dry-run`. `warp-rpc` runs as a tray icon; see [Tray menu](#tray-menu).
 
 **Discord settings:** User Settings → Activity Privacy → enable *Share your detected activities with others*. If Warp appears under Registered Games, remove it, otherwise Game Detection shows "Playing Warp" instead of the Rich Presence.
 
@@ -110,17 +110,25 @@ Create `%APPDATA%\warp_rpc\focus.json` (see `examples/focus.json`):
 
 * **Pause presence**: clears the card and stops updating until unchecked.
 * **Folder**: *Full path*, *Folder name only* or *Hidden* for the folder shown on the card.
-* **Show git branch**: show or hide the branch.
+* **Show git branch**: show or hide the branch. Greyed out while Folder is *Hidden*, because the branch is hidden along with the folder.
 * **Show shell**: show or hide the shell name (and its small icon).
 * **Show timer**: show or hide the elapsed timer.
 * **Show Warp button**: show or hide the Warp button.
-* **Edit hidden folders…**: opens `settings.json` in Notepad.
+* **Edit hidden folders…**: opens `settings.json` with the program associated with `.json` files, or Notepad if there is none. If the file doesn't exist yet, it is created with the defaults first (an empty `hidden_folders` list to fill in).
 * **Open log**: opens `warp_rpc.log`.
 * **Quit**: stops `warp-rpc`.
 
 ## Privacy settings (settings.json)
 
-The tray saves your choices to `%APPDATA%\warp_rpc\settings.json`. You can also edit it by hand; it is re-read automatically, and a file with bad JSON is ignored (the last good settings stay).
+The tray saves your choices to `%APPDATA%\warp_rpc\settings.json`. You can also edit it by hand; it is re-read automatically.
+
+The file is JSON, so a backslash must be doubled. Write Windows paths with `/` or `\\`: `"C:/clients/acme"` or `"C:\\clients\\acme"`, not `"C:\clients\acme"`.
+
+If the file has errors (bad JSON, or it can't be read), it is never overwritten:
+
+* If it is broken when `warp-rpc` starts, the presence stays **paused** until you fix it, so nothing you meant to hide is shown.
+* If it breaks later, the last good settings stay in use.
+* Either way the tray tooltip says *Warp Discord Presence (settings.json has errors)*, the log says why, and the tray menu won't save changes until the file is fixed.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -141,7 +149,9 @@ The tray saves your choices to `%APPDATA%\warp_rpc\settings.json`. You can also 
 }
 ```
 
-A pattern hides that folder **and everything inside it**. In a hidden folder the folder and branch are hidden while `hidden_text` is shown. Patterns use the same `~` and glob `*` syntax as focus rules. Hidden folders always win over focus rules.
+A pattern hides that folder **and everything inside it**. In a hidden folder the folder and branch are hidden while `hidden_text` is shown. Patterns use the same `~` and glob `*` syntax as focus rules; `[`, `{`, `?` and `*` are glob characters, so a folder name containing them needs them escaped (`[[]`, `[{]`, `[?]`, `[*]`).
+
+Hidden folders always win over focus rules: in a hidden folder the card is the plain default card, and none of a matching rule's texts, images or buttons are used. Setting Folder to *Hidden* hides the git branch too.
 
 ## Run at login
 
@@ -167,11 +177,12 @@ Buttons: max 2, http/https only. Discord rate‑limits updates, so `warp-rpc` on
 ## Troubleshooting
 
 * **Shows "Playing Warp" with no details**: that's Game Detection. Remove Warp from Registered Games and restart Discord.
-* **"Discord rejected Application ID"**: copy the *Application ID* (not the public key) from the Developer Portal.
+* **Log alternates `[+] Connected` and `[!] Error` every few seconds**: check the Application ID. Copy the *Application ID* (not the public key) from the Developer Portal.
 * **No folder shown**: check the hook is loaded (`Get-Command Update-WarpRpcStatus`) and that `status.json` changes when you `cd`. Also check the tray's Folder setting isn't *Hidden*.
 * **Icon missing**: the asset key must match exactly and be lowercase; allow a few minutes, then restart Discord.
 * **Nothing happens at login**: check the log file above. Discord must be the desktop app, not the browser.
-* **Debug**: quit the tray app, then run `target\release\warp-rpc.exe --dry-run --client-id <id>` in a terminal to see exactly what would be sent.
+* **Tooltip says "settings.json has errors"**: fix the JSON (see [Privacy settings](#privacy-settings-settingsjson)); the log names the problem.
+* **Debug**: quit the tray app, then run `target\release\warp-rpc.exe --dry-run` in a terminal to see exactly what would be sent (add `--once` for a single update).
 
 ## Project structure
 
