@@ -167,7 +167,7 @@ Hidden folders always win over focus rules: in a hidden folder the card is the p
 
 | Setting | Where | Default |
 |---|---|---|
-| Application ID | `--client-id` or `DISCORD_CLIENT_ID` | (required) |
+| Application ID | `--client-id`, then `DISCORD_CLIENT_ID`, then the ID built into release builds | the built-in ID in release builds; otherwise required |
 | Privacy and display switches | tray menu or `settings.json` | see above |
 | Status file | `RPC_STATUS_FILE` | `%LOCALAPPDATA%\warp_rpc\status.json` |
 | Focus rules | `FOCUS_CFG` | `%APPDATA%\warp_rpc\focus.json` |

@@ -29,7 +29,7 @@ use settings::{Reporting, SettingsStore};
 #[command(version, about)]
 struct Cli {
     /// Discord Application ID.
-    #[arg(long, env = "DISCORD_CLIENT_ID", hide_env_values = true)]
+    #[arg(long)]
     client_id: Option<String>,
     /// Print what would be shown instead of talking to Discord.
     #[arg(long)]
@@ -37,6 +37,18 @@ struct Cli {
     /// With --dry-run: print one update and exit.
     #[arg(long)]
     once: bool,
+}
+
+/// Picks the Application ID: `--client-id`, then `DISCORD_CLIENT_ID`, then the built-in one.
+fn resolve_client_id(
+    cli: Option<String>,
+    env: Option<String>,
+    builtin: Option<&str>,
+) -> Option<String> {
+    cli.into_iter()
+        .chain(env)
+        .chain(builtin.map(str::to_owned))
+        .find(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -67,11 +79,16 @@ fn main() -> anyhow::Result<()> {
     };
     log::info!("[*] Status file: {}", paths::status_file().display());
     log::info!("[*] Focus config: {}", paths::focus_file().display());
-    let client_id = cli.client_id.unwrap_or_default();
-    if !cli.dry_run && (client_id.is_empty() || !client_id.bytes().all(|b| b.is_ascii_digit())) {
+    let builtin = option_env!("WARP_RPC_CLIENT_ID");
+    let client_id = resolve_client_id(
+        cli.client_id,
+        std::env::var("DISCORD_CLIENT_ID").ok(),
+        builtin,
+    );
+    let Some(client_id) = client_id.or_else(|| cli.dry_run.then(String::new)) else {
         log::info!("[!] Set your Discord Application ID: --client-id 123... or DISCORD_CLIENT_ID");
         std::process::exit(2);
-    }
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let opts = daemon::RunOptions {
         client_id,
@@ -113,4 +130,49 @@ fn main() -> anyhow::Result<()> {
             icon,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_client_id;
+
+    #[expect(clippy::unnecessary_wraps, reason = "keeps the call sites short")]
+    fn some(s: &str) -> Option<String> {
+        Some(s.to_owned())
+    }
+
+    #[test]
+    fn cli_wins() {
+        assert_eq!(
+            resolve_client_id(some("111"), some("222"), Some("333")),
+            some("111")
+        );
+    }
+
+    #[test]
+    fn env_beats_builtin() {
+        assert_eq!(
+            resolve_client_id(None, some("222"), Some("333")),
+            some("222")
+        );
+    }
+
+    #[test]
+    fn builtin_used_when_others_missing() {
+        assert_eq!(resolve_client_id(None, None, Some("333")), some("333"));
+    }
+
+    #[test]
+    fn none_when_all_missing() {
+        assert_eq!(resolve_client_id(None, None, None), None);
+    }
+
+    #[test]
+    fn non_digit_values_skipped() {
+        assert_eq!(
+            resolve_client_id(some(""), some("12a"), Some("333")),
+            some("333")
+        );
+        assert_eq!(resolve_client_id(some("x"), None, Some(" ")), None);
+    }
 }

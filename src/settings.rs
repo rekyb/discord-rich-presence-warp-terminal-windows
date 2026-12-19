@@ -262,13 +262,21 @@ impl SettingsStore {
     }
 
     /// Backs the file up to `settings.json.bak`, then writes the defaults, even if it is broken.
+    /// A file that already holds the defaults is not backed up.
     ///
     /// If the backup fails, the file is left alone and the error is returned.
     pub fn restore_defaults(&mut self) -> io::Result<RestoreOutcome> {
-        let outcome = match fs::copy(&self.path, self.backup_path()) {
-            Ok(_) => RestoreOutcome::BackedUp,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => RestoreOutcome::NoFile,
-            Err(e) => return Err(e),
+        // A file that already holds the defaults must not overwrite the real backup.
+        let already_default = fs::read(&self.path)
+            .is_ok_and(|bytes| parse(&bytes).is_ok_and(|s| s == Settings::default()));
+        let outcome = if already_default {
+            RestoreOutcome::AlreadyDefault
+        } else {
+            match fs::copy(&self.path, self.backup_path()) {
+                Ok(_) => RestoreOutcome::BackedUp,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => RestoreOutcome::NoFile,
+                Err(e) => return Err(e),
+            }
         };
         self.save(&Settings::default())?;
         Ok(outcome)
@@ -282,6 +290,8 @@ pub enum RestoreOutcome {
     BackedUp,
     /// There was no file to back up.
     NoFile,
+    /// The file already held the defaults, so the existing backup was kept.
+    AlreadyDefault,
 }
 
 #[cfg(test)]
@@ -639,5 +649,25 @@ mod tests {
         assert!(store.restore_defaults().is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{ broken");
         assert!(store.file_error().is_some());
+    }
+
+    #[test]
+    fn restore_twice_keeps_real_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let real = "{\"show_shell\": false}";
+        fs::write(&path, real).unwrap();
+        let mut store = store_in(&dir);
+        store.refresh();
+        assert_eq!(store.restore_defaults().unwrap(), RestoreOutcome::BackedUp);
+        assert_eq!(
+            store.restore_defaults().unwrap(),
+            RestoreOutcome::AlreadyDefault
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("settings.json.bak")).unwrap(),
+            real
+        );
+        assert_eq!(store.effective(), Settings::default());
     }
 }

@@ -426,7 +426,9 @@ impl App {
                     RestoreOutcome::BackedUp => {
                         log::info!("[*] Restored default settings (backup: settings.json.bak)");
                     }
-                    RestoreOutcome::NoFile => log::info!("[*] Restored default settings"),
+                    RestoreOutcome::NoFile | RestoreOutcome::AlreadyDefault => {
+                        log::info!("[*] Restored default settings");
+                    }
                 }
             }
             Err(e) => log::info!("[!] Can't restore default settings (nothing changed): {e}"),
