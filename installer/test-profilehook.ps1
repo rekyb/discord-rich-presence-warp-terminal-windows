@@ -1,9 +1,9 @@
 ﻿<#
 .SYNOPSIS
-  Tests the installer's profile hook code (profilehook.iss) on throwaway files.
+  Tests the installer's profile hook and shortcut code (profilehook.iss, shortcut.iss) on throwaway files.
 .DESCRIPTION
   Compiles test-profilehook.iss, runs it against files in a temp folder and compares the
-  results byte for byte. The real PowerShell profiles are never read or written.
+  results byte for byte. The real PowerShell profiles and Startup shortcut are never read or written.
 #>
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -14,7 +14,7 @@ $iscc = @(
     (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
 ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 if (-not $iscc) { $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue; if ($cmd) { $iscc = $cmd.Source } }
-if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) was not found. Install it with: winget install --id JRSoftware.InnoSetup -e' }
+if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) was not found. Install it with: winget install --id JRSoftware.InnoSetup -e --silent --accept-source-agreements --accept-package-agreements' }
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ("wdp-hooktest-" + [guid]::NewGuid().ToString('N'))
 $cases = Join-Path $work 'cases'
@@ -32,7 +32,13 @@ $HN = ". `"C:\Users\J$([char]0xFC)rgen\$([char]0x5DE5)$([char]0x5177)\shell\warp
 $R  = '. "C:\Projects\repo\shell\warp_rpc.ps1"  # warp-discord-presence'
 $zh = "# $([char]0x4E2D)$([char]0x6587)"
 
+$HL = '. "c:\apps\warp discord presence\SHELL\warp_rpc.ps1"  # warp-discord-presence'   # same script, other case
+$u16le = [byte[]](0xFF, 0xFE) + [Text.Encoding]::Unicode.GetBytes("x$crlf$R$crlf")
+$u16be = [byte[]](0xFE, 0xFF) + [Text.Encoding]::BigEndianUnicode.GetBytes("x$crlf$H$crlf")
+
 # name = @(input bytes or $null for a missing file, expected bytes or $null for still missing)
+# Install (add-*) drops every marked line; uninstall (remove-*) drops only lines for the
+# installed script (C:\Apps\Warp Discord Presence\shell\warp_rpc.ps1) and keeps the repo line $R.
 $table = [ordered]@{
     'add-missing'              = @($null, (Join-Bytes $bom (ConvertTo-Utf8 "$H$crlf")))
     'add-newdir-missing'       = @($null, (Join-Bytes $bom (ConvertTo-Utf8 "$H$crlf")))
@@ -46,11 +52,30 @@ $table = [ordered]@{
     'add-utf8-nobom'           = @((ConvertTo-Utf8 "# $([char]0xFC)$crlf"), (ConvertTo-Utf8 "# $([char]0xFC)$crlf$H$crlf"))
     'add-trailing-space'       = @((ConvertTo-Utf8 "x$crlf$R   $crlf"), (ConvertTo-Utf8 "x$crlf$H$crlf"))
     'add-marker-midline'       = @((ConvertTo-Utf8 "# warp-discord-presence is cool$crlf"), (ConvertTo-Utf8 "# warp-discord-presence is cool$crlf$H$crlf"))
-    'remove-bom-crlf'          = @((Join-Bytes $bom (ConvertTo-Utf8 "a$crlf$R${crlf}b$crlf")), (Join-Bytes $bom (ConvertTo-Utf8 "a${crlf}b$crlf")))
+    'add-utf16le'              = @($u16le, $u16le)
+    'add-utf16be'              = @($u16be, $u16be)
+    'remove-bom-crlf'          = @((Join-Bytes $bom (ConvertTo-Utf8 "a$crlf$H$crlf$R${crlf}b$crlf")), (Join-Bytes $bom (ConvertTo-Utf8 "a$crlf$R${crlf}b$crlf")))
+    'remove-other-case'        = @((ConvertTo-Utf8 "a$crlf$HL$crlf"), (ConvertTo-Utf8 "a$crlf"))
+    'remove-nonascii'          = @((Join-Bytes $bom (ConvertTo-Utf8 "a$crlf$HN$crlf")), (Join-Bytes $bom (ConvertTo-Utf8 "a$crlf")))
+    'remove-repo-only'         = @((ConvertTo-Utf8 "a$crlf$R$crlf"), (ConvertTo-Utf8 "a$crlf$R$crlf"))
     'remove-none'              = @((ConvertTo-Utf8 "a${crlf}b"), (ConvertTo-Utf8 "a${crlf}b"))
     'remove-missing'           = @($null, $null)
-    'remove-last-no-eol'       = @((ConvertTo-Utf8 "a`n$R"), (ConvertTo-Utf8 "a`n"))
-    'remove-gbk'               = @((Join-Bytes (ConvertTo-Gbk "$zh$crlf") (ConvertTo-Utf8 "$R$crlf")), (ConvertTo-Gbk "$zh$crlf"))
+    'remove-last-no-eol'       = @((ConvertTo-Utf8 "a`n$H"), (ConvertTo-Utf8 "a`n"))
+    'remove-gbk'               = @((Join-Bytes (ConvertTo-Gbk "$zh$crlf") (ConvertTo-Utf8 "$H$crlf")), (ConvertTo-Gbk "$zh$crlf"))
+    'remove-utf16le'           = @($u16le, $u16le)
+}
+# Files that must keep their modification time, and cases that must report "skipped (UTF-16)"
+$untouched = 'add-utf16le', 'add-utf16be', 'remove-repo-only', 'remove-none', 'remove-utf16le'
+$wantSkipped = 'add-utf16le', 'add-utf16be', 'remove-utf16le'
+
+# Shortcut cases. lnkdel-*: deleted only when the target is $work\OWN.exe (any case).
+# lnkid-*: the --client-id parsed from the shortcut's arguments (dummy IDs).
+$lnkDel = [ordered]@{ 'lnkdel-own' = @('own.exe', $true); 'lnkdel-other' = @('other.exe', $false) }
+$lnkId = [ordered]@{
+    'lnkid-plain'  = @('--client-id 111222333', '111222333')
+    'lnkid-middle' = @('--foo --client-id   444555 --bar', '444555')
+    'lnkid-glued'  = @('--client-idx 5', '')
+    'lnkid-none'   = @('', '')
 }
 
 function CasePath($name) {
@@ -61,8 +86,25 @@ foreach ($name in $table.Keys) {
     $in = $table[$name][0]
     if ($null -ne $in) { [IO.File]::WriteAllBytes((CasePath $name), [byte[]]$in) }
 }
-$noneStamp = (Get-Item (CasePath 'remove-none')).LastWriteTimeUtc
+$stamps = @{}
+foreach ($name in $untouched) { $stamps[$name] = (Get-Item (CasePath $name)).LastWriteTimeUtc }
+
+$ws = New-Object -ComObject WScript.Shell
+foreach ($t in 'own.exe', 'other.exe') { [IO.File]::WriteAllBytes((Join-Path $work $t), [byte[]]@()) }
+foreach ($name in $lnkDel.Keys) {
+    [IO.File]::WriteAllBytes((Join-Path $cases $name), [byte[]]@())
+    $l = $ws.CreateShortcut((Join-Path $work "$name.lnk")); $l.TargetPath = Join-Path $work $lnkDel[$name][0]; $l.Save()
+}
+foreach ($name in $lnkId.Keys) {
+    [IO.File]::WriteAllBytes((Join-Path $cases $name), [byte[]]@())
+    $l = $ws.CreateShortcut((Join-Path $work "$name.lnk")); $l.TargetPath = Join-Path $work 'own.exe'; $l.Arguments = $lnkId[$name][0]; $l.Save()
+}
 Start-Sleep -Milliseconds 50
+
+function Write-Result([bool]$ok, [string]$name) {
+    Write-Host ("{0}  {1}" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $name)
+    if (-not $ok) { $script:failures++ }
+}
 
 try {
     & $iscc /Q "/O$work" (Join-Path $here 'test-profilehook.iss')
@@ -70,6 +112,8 @@ try {
     $p = Start-Process -FilePath (Join-Path $work 'test-profilehook.exe') -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES `"/CASES=$work`"" -Wait -PassThru
     if (-not (Test-Path (Join-Path $work 'done.txt'))) { throw "The test setup did not run (exit code $($p.ExitCode))." }
     if (Test-Path (Join-Path $work 'failed.txt')) { throw "Calls failed: $(Get-Content (Join-Path $work 'failed.txt'))" }
+    $skipped = @(if (Test-Path (Join-Path $work 'skipped.txt')) { Get-Content (Join-Path $work 'skipped.txt') })
+    $deleted = @(if (Test-Path (Join-Path $work 'deleted.txt')) { Get-Content (Join-Path $work 'deleted.txt') })
 
     $failures = 0
     foreach ($name in $table.Keys) {
@@ -77,16 +121,26 @@ try {
         $path = CasePath $name
         $got = if (Test-Path $path) { [IO.File]::ReadAllBytes($path) } else { $null }
         $ok = if ($null -eq $want) { $null -eq $got } else { ($null -ne $got) -and ([Convert]::ToBase64String($got) -eq [Convert]::ToBase64String([byte[]]$want)) }
-        if ($name -eq 'remove-none' -and (Get-Item $path).LastWriteTimeUtc -ne $noneStamp) { $ok = $false }
-        Write-Host ("{0}  {1}" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $name)
+        if ($stamps.ContainsKey($name) -and (Get-Item $path).LastWriteTimeUtc -ne $stamps[$name]) { $ok = $false }
+        if (($wantSkipped -contains $name) -ne ($skipped -contains $name)) { $ok = $false }
+        Write-Result $ok $name
         if (-not $ok) {
-            $failures++
             if ($null -ne $got) { Write-Host ('      got:  ' + [BitConverter]::ToString($got)) }
             if ($null -ne $want) { Write-Host ('      want: ' + [BitConverter]::ToString([byte[]]$want)) }
         }
     }
-    if ($failures) { throw "$failures profile hook case(s) failed." }
-    Write-Host "All $($table.Count) profile hook cases passed."
+    foreach ($name in $lnkDel.Keys) {
+        $shouldDelete = $lnkDel[$name][1]
+        $exists = Test-Path (Join-Path $work "$name.lnk")
+        Write-Result (($exists -ne $shouldDelete) -and (($deleted -contains $name) -eq $shouldDelete)) $name
+    }
+    foreach ($name in $lnkId.Keys) {
+        $got = [IO.File]::ReadAllText((Join-Path $work "$name.out"))
+        Write-Result ($got -eq $lnkId[$name][1]) $name
+    }
+    $total = $table.Count + $lnkDel.Count + $lnkId.Count
+    if ($failures) { throw "$failures of $total installer code case(s) failed." }
+    Write-Host "All $total installer code cases passed."
 } finally {
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 }

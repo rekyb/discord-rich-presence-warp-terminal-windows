@@ -19,7 +19,7 @@ $dist = Join-Path $repo 'dist'
 
 # Restored at the end, so the ID doesn't linger in the calling shell
 $savedId = $env:WARP_RPC_CLIENT_ID
-if ($ClientId) { $env:WARP_RPC_CLIENT_ID = $ClientId.Trim() }
+if ($ClientId -and $ClientId.Trim()) { $env:WARP_RPC_CLIENT_ID = $ClientId.Trim() }   # whitespace-only counts as not given
 if ($env:WARP_RPC_CLIENT_ID -and $env:WARP_RPC_CLIENT_ID -notmatch '^\d+$') {
     $env:WARP_RPC_CLIENT_ID = $savedId
     throw 'The Application ID must be digits only.'
@@ -47,7 +47,7 @@ if (-not $iscc) {
     if ($cmd) { $iscc = $cmd.Source }
 }
 if (-not $iscc) {
-    throw 'Inno Setup 6 (ISCC.exe) was not found. Install it with: winget install --id JRSoftware.InnoSetup -e'
+    throw 'Inno Setup 6 (ISCC.exe) was not found. Install it with: winget install --id JRSoftware.InnoSetup -e --silent --accept-source-agreements --accept-package-agreements'
 }
 
 Write-Host "Building warp-rpc $version (cargo build --release --locked) ..."

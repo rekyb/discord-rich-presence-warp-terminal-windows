@@ -1,5 +1,5 @@
-﻿; Test harness for profilehook.iss: compiled and run by test-profilehook.ps1.
-; It edits only the files in the folder passed as /CASES=..., never the real profiles,
+﻿; Test harness for profilehook.iss and shortcut.iss: compiled and run by test-profilehook.ps1.
+; It edits only the files in the folder passed as /CASES=..., never the real profiles or shortcuts,
 ; then exits from InitializeSetup without installing anything.
 
 [Setup]
@@ -12,27 +12,48 @@ OutputBaseFilename=test-profilehook
 
 [Code]
 #include "profilehook.iss"
+#include "shortcut.iss"
 
-procedure RunCase(const Dir, Name: String);
+procedure RunCase(Dir: String; const Name: String);
 var
-  Path, Hook: String;
-  Ok: Boolean;
+  Path, Hook, Script, Id: String;
+  Code: Integer;
+  Paths: TArrayOfString;
 begin
+  Dir := AddBackslash(Dir);
+  if Copy(Name, 1, 7) = 'lnkdel-' then
+  begin
+    if DeleteShortcutIfTarget(Dir + Name + '.lnk', Dir + 'OWN.exe') then
+      SaveStringToFile(Dir + 'deleted.txt', Name + #13#10, True);
+    Exit;
+  end;
+  if Copy(Name, 1, 6) = 'lnkid-' then
+  begin
+    SetArrayLength(Paths, 2);
+    Paths[0] := Dir + 'missing.lnk';
+    Paths[1] := Dir + Name + '.lnk';
+    Id := ClientIdFromShortcuts(Paths);
+    SaveStringToFile(Dir + Name + '.out', Id, False);
+    Exit;
+  end;
   // newdir cases go into a folder that doesn't exist yet
   if Pos('newdir', Name) > 0 then
-    Path := AddBackslash(Dir) + 'newdir\' + Name
+    Path := Dir + 'newdir\' + Name
   else
-    Path := AddBackslash(Dir) + Name;
+    Path := Dir + Name;
   if Pos('nonascii', Name) > 0 then
-    Hook := '. "C:\Users\J' + #$00FC + 'rgen\' + #$5DE5 + #$5177 + '\shell\warp_rpc.ps1"  ' + HookMarker
+    Script := 'C:\Users\J' + #$00FC + 'rgen\' + #$5DE5 + #$5177 + '\shell\warp_rpc.ps1'
   else
-    Hook := '. "C:\Apps\Warp Discord Presence\shell\warp_rpc.ps1"  ' + HookMarker;
+    Script := 'C:\Apps\Warp Discord Presence\shell\warp_rpc.ps1';
+  Hook := '. "' + Script + '"  ' + HookMarker;
   if Copy(Name, 1, 4) = 'add-' then
-    Ok := AddHookToFile(Path, Hook)
+    Code := AddHookToFile(Path, Hook)
   else
-    Ok := RemoveHookFromFile(Path);
-  if not Ok then
-    SaveStringToFile(AddBackslash(Dir) + 'failed.txt', Name + #13#10, True);
+    Code := RemoveHookFromFile(Path, Script);
+  if Code = HookFailed then
+    SaveStringToFile(Dir + 'failed.txt', Name + #13#10, True);
+  if Code = HookSkippedUtf16 then
+    SaveStringToFile(Dir + 'skipped.txt', Name + #13#10, True);
 end;
 
 function InitializeSetup: Boolean;

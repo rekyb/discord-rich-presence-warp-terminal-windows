@@ -10,6 +10,14 @@
 #define AppExe "warp-rpc.exe"
 #define AppGuid "41A92B52-71F4-413A-86E6-89C87976B91F"
 #define Root RemoveBackslashUnlessRoot(SourcePath) + "\.."
+; VersionInfoVersion takes numbers only: drop any "-pre" or "+build" suffix.
+#define NumVersion AppVersion
+#if Pos("+", NumVersion) > 0
+  #define NumVersion Copy(NumVersion, 1, Pos("+", NumVersion) - 1)
+#endif
+#if Pos("-", NumVersion) > 0
+  #define NumVersion Copy(NumVersion, 1, Pos("-", NumVersion) - 1)
+#endif
 
 [Setup]
 AppId={{{#AppGuid}}
@@ -32,7 +40,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#NumVersion}
 VersionInfoProductName={#AppName}
 
 [Tasks]
@@ -55,10 +63,10 @@ Filename: "{app}\{#AppExe}"; Parameters: "{code:ClientIdArgs}"; WorkingDir: "{ap
 
 [Code]
 #include "profilehook.iss"
+#include "shortcut.iss"
 
 var
   IdPage: TInputQueryWizardPage;
-  RemoveProfileHook: Boolean;
 
 // Both Windows PowerShell 5.1 and PowerShell 7 profiles, in the real (maybe redirected) Documents.
 function ProfilePath(Index: Integer): String;
@@ -67,6 +75,28 @@ begin
     Result := ExpandConstant('{userdocs}\WindowsPowerShell\Microsoft.PowerShell_profile.ps1')
   else
     Result := ExpandConstant('{userdocs}\PowerShell\Microsoft.PowerShell_profile.ps1');
+end;
+
+function StartupShortcut: String;
+begin
+  Result := ExpandConstant('{userstartup}\{#AppName}.lnk');
+end;
+
+function HookScript: String;
+begin
+  Result := ExpandConstant('{app}\shell\warp_rpc.ps1');
+end;
+
+// The ID from an existing Startup or Start Menu shortcut (ours or install.ps1's), so an upgrade
+// keeps the user's own Application ID. Never logged.
+function PreviousClientId: String;
+var
+  Paths: TArrayOfString;
+begin
+  SetArrayLength(Paths, 2);
+  Paths[0] := StartupShortcut;
+  Paths[1] := ExpandConstant('{userprograms}\{#AppName}.lnk');
+  Result := ClientIdFromShortcuts(Paths);
 end;
 
 function EnteredClientId: String;
@@ -86,7 +116,7 @@ begin
       Result := False;
 end;
 
-// Shortcut and launch parameters: only pass --client-id when the user typed one.
+// Shortcut and launch parameters: only pass --client-id when there is one.
 function ClientIdArgs(Param: String): String;
 begin
   if EnteredClientId = '' then
@@ -105,6 +135,7 @@ begin
   Sleep(500);
 end;
 
+// InitializeWizard also runs for silent installs, so the pre-filled ID is kept there too.
 procedure InitializeWizard;
 begin
   IdPage := CreateInputQueryPage(wpSelectTasks,
@@ -113,6 +144,7 @@ begin
     'Leave this empty to use the built-in Application ID. To use your own Discord application, ' +
     'paste its Application ID (digits only) from the Discord Developer Portal.');
   IdPage.Add('Application ID:', False);
+  IdPage.Values[0] := PreviousClientId;
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -135,47 +167,50 @@ begin
   Result := '';
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
+procedure AddProfileHooks;
 var
   I: Integer;
   HookLine: String;
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('profilehook') then
-  begin
-    HookLine := '. "' + ExpandConstant('{app}\shell\warp_rpc.ps1') + '"  ' + HookMarker;
-    for I := 0 to 1 do
-      if not AddHookToFile(ProfilePath(I), HookLine) then
+  HookLine := '. "' + HookScript + '"  ' + HookMarker;
+  for I := 0 to 1 do
+    case AddHookToFile(ProfilePath(I), HookLine) of
+      HookFailed:
         Log('Could not add the hook to ' + ProfilePath(I));
-  end;
+      HookSkippedUtf16:
+        begin
+          Log('Left the UTF-16 profile alone: ' + ProfilePath(I));
+          SuppressibleMsgBox('Your PowerShell profile is saved as UTF-16, so Setup did not change it:' + #13#10 +
+            ProfilePath(I) + #13#10#13#10 +
+            'To turn on the status hook, add this line to it yourself:' + #13#10 + HookLine,
+            mbInformation, MB_OK, IDOK);
+        end;
+    end;
 end;
 
-// Whether this install added the profile hook. Setup records the selected tasks in the
-// uninstall key; read it before the uninstaller deletes that key.
-function InstalledWithProfileHook: Boolean;
-var
-  Tasks: String;
+procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  Result := False;
-  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + '{#AppGuid}' + '}_is1',
-    'Inno Setup: Selected Tasks', Tasks) then
-    Result := Pos(',profilehook,', ',' + Lowercase(Tasks) + ',') > 0;
+  if CurStep <> ssPostInstall then Exit;
+  if WizardIsTaskSelected('profilehook') then
+    AddProfileHooks;
+  // A reinstall with autostart unchecked removes our earlier Startup shortcut (not install.ps1's).
+  if not WizardIsTaskSelected('autostart') then
+    if DeleteShortcutIfTarget(StartupShortcut, ExpandConstant('{app}\{#AppExe}')) then
+      Log('Removed the Startup shortcut from an earlier install.');
 end;
 
-function InitializeUninstall: Boolean;
-begin
-  RemoveProfileHook := InstalledWithProfileHook;
-  StopRunningCopies;
-  Result := True;
-end;
-
-// Only undo the hook when this install added it, so a hook line from install.ps1 (pointing at a
-// repo checkout) survives uninstalling a copy that was installed without the hook.
+// Runs after the user confirmed the uninstall, so cancelling leaves the app running.
+// Removes only hook lines pointing at this install's script, whatever tasks were chosen;
+// install.ps1's line for a repo checkout stays.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   I: Integer;
 begin
-  if (CurUninstallStep = usUninstall) and RemoveProfileHook then
-    for I := 0 to 1 do
-      if not RemoveHookFromFile(ProfilePath(I)) then
-        Log('Could not remove the hook from ' + ProfilePath(I));
+  if CurUninstallStep <> usUninstall then Exit;
+  StopRunningCopies;
+  for I := 0 to 1 do
+    case RemoveHookFromFile(ProfilePath(I), HookScript) of
+      HookFailed: Log('Could not remove the hook from ' + ProfilePath(I));
+      HookSkippedUtf16: Log('Left the UTF-16 profile alone: ' + ProfilePath(I));
+    end;
 end;
