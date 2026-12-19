@@ -1,7 +1,7 @@
 # Warp Discord Rich Presence: status writer for PowerShell (Windows PowerShell 5.1 and pwsh 7).
 # Dot-source this from your $PROFILE:   . "C:\path\to\repo\shell\warp_rpc.ps1"
 # It wraps your existing prompt (works with Warp, oh-my-posh, starship) and writes
-# %LOCALAPPDATA%\warp_rpc\status.json only when the folder changes. The Python script
+# %LOCALAPPDATA%\warp_rpc\status.json only when the folder changes. warp-rpc
 # reads the git branch itself, so no git.exe call happens on each prompt.
 
 if (-not $env:RPC_STATUS_FILE) {
