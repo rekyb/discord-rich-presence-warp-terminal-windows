@@ -11,3 +11,5 @@ tmp/
 # local state files
 *.log
 /tmp/
+# Rust build output
+/target
