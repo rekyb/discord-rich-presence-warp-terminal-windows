@@ -17,29 +17,71 @@ Show your **Warp Terminal** activity on Discord with custom text, icons, buttons
 * Works with **Windows PowerShell 5.1**, **PowerShell 7**, and **Git Bash** (WSL optional)
 * Auto‑reconnects when Discord restarts, runs hidden at login, single instance only
 
-## Quick start
+## Install
+
+Requires Windows 10 or 11 and the Discord desktop app.
+
+1. Download `WarpDiscordPresence-Setup-x.y.z.exe` from the [Releases page](https://github.com/rekyb/discord-rich-presence-warp-terminal-windows/releases/latest) and run it. No admin rights are needed.
+2. The wizard asks for:
+   * **Discord Application ID** (optional): leave it empty to use the built-in one.
+   * **Start at login**: puts a shortcut in your Startup folder.
+   * **Add the PowerShell hook**: adds the status hook to your Windows PowerShell and PowerShell 7 profiles. Profiles saved as UTF-16 are left alone, and the wizard tells you the line to add yourself.
+   * **Launch**: starts the app when setup finishes.
+3. Open a new Warp tab.
+
+The app is installed to `%LOCALAPPDATA%\Programs\Warp Discord Presence` and also gets a Start Menu entry.
+
+**SmartScreen:** the installer isn't code-signed, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**.
+
+**Verify the download** (optional): each release has a `.sha256` file next to the installer. The two hashes must match:
+
+```powershell
+Get-FileHash .\WarpDiscordPresence-Setup-x.y.z.exe -Algorithm SHA256
+Get-Content .\WarpDiscordPresence-Setup-x.y.z.exe.sha256
+```
+
+**Your own Application ID:** enter it on the wizard's ID page (re-run setup to change it later), or pass `--client-id` or set `DISCORD_CLIENT_ID`. Your own application needs the art assets uploaded, see [Create a Discord application](#create-a-discord-application--upload-assets).
+
+**Uninstall:** Settings → Apps → Installed apps → Warp Discord Presence. Your settings in `%APPDATA%\warp_rpc` are kept; delete that folder to remove them too.
+
+**Git Bash and WSL hooks** are still set up by hand, see [Shell hooks](#shell-hooks); their scripts are in `%LOCALAPPDATA%\Programs\Warp Discord Presence\shell\`.
+
+If you run setup with Inno Setup's optional `/LOG` switch, the log can contain the Application ID you entered. Don't share it.
+
+To try the app without the PowerShell hook, or to see what it would send:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Warp Discord Presence\warp-rpc.exe" --dry-run --once
+```
+
+`--dry-run` prints what would be sent without touching Discord (`[dry-run] paused` while paused); `--once` prints a single update and exits and only works together with `--dry-run`. `warp-rpc` runs as a tray icon; see [Tray menu](#tray-menu).
+
+**Discord settings:** User Settings → Activity Privacy → enable *Share your detected activities with others*. If Warp appears under Registered Games, remove it, otherwise Game Detection shows "Playing Warp" instead of the Rich Presence.
+
+## Build from source
 
 Requires [Rust](https://rustup.rs) (rustup) and the Discord desktop app.
 
 ```powershell
-# 1) Create a Discord application (below) and copy its Application ID
-
-# 2) Install: build, PowerShell profile hook, start at login
+# Build, PowerShell profile hook, start at login
 .\install.ps1 -ClientId 123456789012345678 -ProfileHook -Autostart
 
-# 3) Open a new Warp tab
-```
-
-To try it in the foreground first:
-
-```powershell
+# Or try it in the foreground first
 .\install.ps1 -ProfileHook
 cargo run --release -- --client-id 123456789012345678
 ```
 
-`--dry-run` prints what would be sent without touching Discord (`[dry-run] paused` while paused); add `--once` to print a single update and exit. `--once` only works together with `--dry-run`. `warp-rpc` runs as a tray icon; see [Tray menu](#tray-menu).
+Then open a new Warp tab. `install.ps1` doesn't use the installer, so a source install keeps everything in the checkout (`target\release\warp-rpc.exe`).
 
-**Discord settings:** User Settings → Activity Privacy → enable *Share your detected activities with others*. If Warp appears under Registered Games, remove it, otherwise Game Detection shows "Playing Warp" instead of the Rich Presence.
+### Build the installer yourself
+
+Install [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install --id JRSoftware.InnoSetup -e`), then:
+
+```powershell
+.\build-installer.ps1 [-ClientId <id>]
+```
+
+The installer and its `.sha256` land in `dist\`. Without `-ClientId` the script uses the `WARP_RPC_CLIENT_ID` environment variable; with neither, the build has no built-in Application ID. The ID is never printed.
 
 ## Create a Discord application & upload assets
 
@@ -56,25 +98,27 @@ New assets can take a few minutes to show up. Shells without an uploaded icon ju
 
 `warp-rpc` learns your current folder from `%LOCALAPPDATA%\warp_rpc\status.json`, which a small hook writes whenever you change folders. Without a hook it still works, but shows only the shell name and no folder or branch.
 
-**PowerShell** (`install.ps1 -ProfileHook` does this): add to `$PROFILE`
+**PowerShell** (the installer's "Add the PowerShell hook" task and `install.ps1 -ProfileHook` do this): add to `$PROFILE`
 
 ```powershell
-. "C:\path\to\repo\shell\warp_rpc.ps1"
+. "$env:LOCALAPPDATA\Programs\Warp Discord Presence\shell\warp_rpc.ps1"
 ```
+
+(For a source install, use the path to `shell\warp_rpc.ps1` in your checkout.)
 
 It wraps your existing prompt, so Warp's own prompt, oh-my-posh and starship keep working. If profiles are blocked, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
 
 **Git Bash**: add to `~/.bashrc`
 
 ```bash
-source "/c/path/to/repo/shell/warp_rpc.bash"
+source "/c/Users/<you>/AppData/Local/Programs/Warp Discord Presence/shell/warp_rpc.bash"
 ```
 
 **WSL**: same line in WSL's `~/.bashrc`, with the status file pointed at Windows first:
 
 ```bash
 export RPC_STATUS_FILE="/mnt/c/Users/<you>/AppData/Local/warp_rpc/status.json"
-source "/mnt/c/path/to/repo/shell/warp_rpc.bash"
+source "/mnt/c/Users/<you>/AppData/Local/Programs/Warp Discord Presence/shell/warp_rpc.bash"
 ```
 
 **cmd.exe** has no prompt hook; presence shows "Using CMD • On Warp".
@@ -157,11 +201,11 @@ Hidden folders always win over focus rules: in a hidden folder the card is the p
 
 ## Run at login
 
-`install.ps1 -Autostart` builds the app (`cargo build --release --locked`), puts a shortcut in your Startup folder (`shell:startup`) that runs `target\release\warp-rpc.exe --client-id <id>`, and starts it right away. Leave out `-ClientId` to reuse the ID from the existing shortcut. No admin rights needed. It also stops a running copy first, including the old Python version.
+The installer's "Start at login" task does this. From source, `install.ps1 -Autostart` builds the app (`cargo build --release --locked`), puts a shortcut in your Startup folder (`shell:startup`) that runs `target\release\warp-rpc.exe --client-id <id>`, and starts it right away. Leave out `-ClientId` to reuse the ID from the existing shortcut. No admin rights needed. It also stops a running copy first, including the old Python version.
 
 * Log: `%LOCALAPPDATA%\warp_rpc\warp_rpc.log`
 * Stop: **Quit** in the tray menu
-* Remove everything: `.\install.ps1 -Uninstall` (your `%APPDATA%\warp_rpc` settings are kept)
+* Remove a source install: `.\install.ps1 -Uninstall` (your `%APPDATA%\warp_rpc` settings are kept)
 
 ## Configuration
 
@@ -184,7 +228,7 @@ Buttons: max 2, http/https only. Discord rate‑limits updates, so `warp-rpc` se
 * **Icon missing**: the asset key must match exactly and be lowercase; allow a few minutes, then restart Discord.
 * **Nothing happens at login**: check the log file above. Discord must be the desktop app, not the browser.
 * **Tooltip says "settings.json has errors"**: fix the JSON (see [Privacy settings](#privacy-settings-settingsjson)); the log names the problem.
-* **Debug**: quit the tray app, then run `target\release\warp-rpc.exe --dry-run` in a terminal to see exactly what would be sent (add `--once` for a single update).
+* **Debug**: quit the tray app, then run `& "$env:LOCALAPPDATA\Programs\Warp Discord Presence\warp-rpc.exe" --dry-run` (or `target\release\warp-rpc.exe --dry-run` for a source build) in a terminal to see exactly what would be sent (add `--once` for a single update).
 
 ## Project structure
 
@@ -202,6 +246,9 @@ Buttons: max 2, http/https only. Discord rate‑limits updates, so `warp-rpc` se
 │  ├─ paths.rs, logging.rs    file locations, log file
 │  └─ single_instance.rs, win.rs   single-instance mutex, Win32 calls
 ├─ install.ps1                build, profile hook, autostart, uninstall
+├─ build-installer.ps1        build the Inno Setup installer into dist\
+├─ installer/                 Inno Setup script and its tests
+├─ .github/workflows/         release workflow (draft release on version tags)
 ├─ shell/
 │  ├─ warp_rpc.ps1            PowerShell status writer
 │  └─ warp_rpc.bash           Git Bash / WSL status writer
@@ -212,7 +259,7 @@ Buttons: max 2, http/https only. Discord rate‑limits updates, so `warp-rpc` se
 ## Security & TOS
 
 * No client modification and no self‑botting; uses public desktop IPC.
-* Avoid committing your Application ID; pass it on the command line or via env var.
+* Avoid committing your Application ID; pass it on the command line or via env var. Release builds take their built-in ID from the `WARP_RPC_CLIENT_ID` repository secret, never from a file in the repo.
 
 ## License
 

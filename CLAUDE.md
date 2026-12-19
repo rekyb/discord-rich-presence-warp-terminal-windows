@@ -4,7 +4,7 @@ Guidance for working in this repo. The project is a single Rust tray app, `warp-
 
 ## Project rules
 
-- Never commit the Discord Application ID. It lives only in the Startup shortcut's arguments, `--client-id` or `DISCORD_CLIENT_ID`.
+- Never commit the Discord Application ID. It lives only in the Startup shortcut's arguments, `--client-id`, `DISCORD_CLIENT_ID`, and, for the built-in default, the build-time env var `WARP_RPC_CLIENT_ID` (the repo secret of the same name in CI).
 - Keep NSTTivana's credit in README.md and keep the MIT LICENSE.
 - Windows 11 with a GBK system code page. Read and write every text file as UTF-8 explicitly, and accept a BOM on read.
 - File locations and formats are a contract with the shell hooks. Don't change them:
@@ -14,6 +14,13 @@ Guidance for working in this repo. The project is a single Rust tray app, `warp-
 - The single-instance mutex is `Local\warp_discord_presence`, the same name the Python version uses, so the two never run at once.
 - `warp-svc.exe` (Cloudflare WARP) must never count as Warp.
 - Commits carry no Claude attribution.
+
+## Releasing
+
+1. Bump `version` in `Cargo.toml` and commit.
+2. `git tag vX.Y.Z && git push origin vX.Y.Z`. The tag must equal the Cargo version, or the workflow fails.
+3. `.github/workflows/release.yml` tests, builds the installer and drafts the release. Review the draft on GitHub and publish it.
+4. The repo secret `WARP_RPC_CLIENT_ID` must be set (`gh secret set WARP_RPC_CLIENT_ID`). Without it the build has no built-in Application ID and the workflow prints a warning. Never commit it.
 
 ## Toolchain and manifest
 

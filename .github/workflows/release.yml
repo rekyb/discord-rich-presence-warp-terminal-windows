@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test the installer's profile hook code
+        run: .\installer\test-profilehook.ps1
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Check that the tag matches the Cargo version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
+          $inPackage = $false
+          $version = $null
+          foreach ($line in Get-Content Cargo.toml) {
+              if ($line -match '^\s*\[(.+)\]\s*$') { $inPackage = ($Matches[1] -eq 'package'); continue }
+              if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"') { $version = $Matches[1]; break }
+          }
+          if (-not $version) { throw 'Could not read the version from Cargo.toml.' }
+          if ($tagVersion -ne $version) {
+              throw "Tag $env:GITHUB_REF_NAME does not match the Cargo.toml version $version."
+          }
+          Write-Host "Tag and Cargo.toml agree on $version."
+
+      - name: Build the installer
+        env:
+          WARP_RPC_CLIENT_ID: ${{ secrets.WARP_RPC_CLIENT_ID }}
+        run: |
+          if (-not $env:WARP_RPC_CLIENT_ID) {
+              Write-Host '::warning title=No built-in Application ID::The WARP_RPC_CLIENT_ID secret is empty, so this build has no built-in Application ID. Users would have to enter their own.'
+          }
+          .\build-installer.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WarpDiscordPresence-Setup
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Draft the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # PowerShell doesn't expand wildcards for native commands, so list the files here
+          $files = @(Get-ChildItem dist -File | Where-Object { $_.Extension -in '.exe', '.sha256' } | ForEach-Object { $_.FullName })
+          gh release create "$env:GITHUB_REF_NAME" @files --draft --generate-notes --title "Warp Discord Presence $env:GITHUB_REF_NAME"
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit code $LASTEXITCODE)." }
