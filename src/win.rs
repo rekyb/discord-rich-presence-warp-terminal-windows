@@ -9,7 +9,9 @@ use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
     STD_OUTPUT_HANDLE, SetStdHandle,
 };
-use windows::core::w;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{HSTRING, w};
 
 /// Attaches to the parent's console so `--dry-run` output reaches the terminal.
 pub fn attach_parent_console() {
@@ -51,4 +53,14 @@ fn redirect_to_console(which: STD_HANDLE) {
         };
         let _ = SetStdHandle(which, h);
     }
+}
+
+/// Opens `path` with its associated program; returns false when Windows can't.
+pub fn shell_open(path: &std::path::Path) -> bool {
+    let file = HSTRING::from(path.as_os_str());
+    // SAFETY: both strings are NUL-terminated wide strings that outlive the call;
+    // no window, parameters or directory are passed.
+    let result = unsafe { ShellExecuteW(None, w!("open"), &file, None, None, SW_SHOWNORMAL) };
+    // ShellExecuteW reports success as a pseudo-handle greater than 32.
+    result.0 as usize > 32
 }
