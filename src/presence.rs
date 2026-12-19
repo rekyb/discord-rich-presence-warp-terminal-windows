@@ -173,7 +173,7 @@ pub fn build_card(input: &CardInput<'_>, s: &Settings, timer: &mut Timer, now: i
     if !branch.is_empty() {
         parts.push(format!("git:{branch}"));
     }
-    if hidden_folder {
+    if hidden_folder && !s.hidden_text.is_empty() {
         parts.push(s.hidden_text.clone());
     }
     let mut details = "command line".to_owned();
@@ -205,7 +205,7 @@ pub fn build_card(input: &CardInput<'_>, s: &Settings, timer: &mut Timer, now: i
             details = text;
         }
         if let Some(text) = rule.state.as_deref().and_then(|t| vars.render(t)) {
-            state = if hidden_folder {
+            state = if hidden_folder && !s.hidden_text.is_empty() {
                 format!("{text} • {}", s.hidden_text)
             } else {
                 text
@@ -215,15 +215,17 @@ pub fn build_card(input: &CardInput<'_>, s: &Settings, timer: &mut Timer, now: i
             v.clone_into(&mut card.large_image);
         }
         if let Some(v) = non_empty(rule.large_text.as_deref()) {
-            v.clone_into(&mut card.large_text);
+            card.large_text = truncate_chars(v, MAX_FIELD_CHARS);
         }
         if let Some(img) = non_empty(rule.small_image.as_deref()) {
-            let text =
-                non_empty(rule.small_text.as_deref()).map_or(shell_upper.clone(), str::to_owned);
+            let text = truncate_chars(
+                non_empty(rule.small_text.as_deref()).unwrap_or(&shell_upper),
+                MAX_FIELD_CHARS,
+            );
             card.small_image = Some((img.to_owned(), text));
         }
-        // A rule's button URL may point at the project, so a hidden folder never uses it.
-        if !hidden_folder {
+        // A rule's button URL may point at the project, so hidden folder modes never use it.
+        if !folder_hidden {
             rule_buttons = &rule.buttons;
         }
     }
@@ -276,6 +278,7 @@ fn non_empty(v: Option<&str>) -> Option<&str> {
 }
 
 /// Template variables; `None` means the value is hidden from the card.
+#[derive(Debug)]
 struct Vars<'a> {
     cwd: Option<&'a str>,
     cwd_short: Option<&'a str>,
@@ -441,6 +444,66 @@ mod tests {
         let c = card(&st, "main", Some(&ok), Privacy::Visible, &s);
         assert_eq!(c.state, "in C:\\clients\\acme");
         assert_eq!(c.buttons[0].0, "Warp");
+    }
+
+    #[test]
+    fn folder_mode_hidden_hides_folder_branch_and_rule_buttons() {
+        let s = Settings {
+            folder: FolderMode::Hidden,
+            ..Settings::default()
+        };
+        let mut rule = rule_with_state("x");
+        rule.buttons = vec![FocusButton {
+            label: "Repo".to_owned(),
+            url: "https://example.com/acme".to_owned(),
+        }];
+        let c = card(
+            &status(r"C:\clients\acme", "pwsh"),
+            "main",
+            Some(&rule),
+            Privacy::Visible,
+            &s,
+        );
+        assert_eq!(c.buttons[0].1, "https://warp.dev");
+        let c = card(
+            &status(r"C:\clients\acme", "pwsh"),
+            "main",
+            None,
+            Privacy::Visible,
+            &s,
+        );
+        assert_eq!(c.state, "Using PWSH • On Warp");
+    }
+
+    #[test]
+    fn empty_hidden_text_leaves_no_trailing_separator() {
+        let s = Settings {
+            hidden_text: String::new(),
+            ..Settings::default()
+        };
+        let st = status(r"C:\x", "pwsh");
+        let c = card(&st, "main", None, Privacy::HiddenFolder, &s);
+        assert_eq!(c.state, "Using PWSH • On Warp");
+        let rule = rule_with_state("static");
+        let c = card(&st, "main", Some(&rule), Privacy::HiddenFolder, &s);
+        assert_eq!(c.state, "static");
+    }
+
+    #[test]
+    fn rule_image_texts_capped_at_128_chars() {
+        let mut rule = rule_with_state("x");
+        rule.large_text = Some("é".repeat(200));
+        rule.small_image = Some("img".to_owned());
+        rule.small_text = Some("é".repeat(200));
+        let c = card(
+            &status(r"C:\p", "pwsh"),
+            "",
+            Some(&rule),
+            Privacy::Visible,
+            &Settings::default(),
+        );
+        assert_eq!(c.large_text.chars().count(), 128);
+        assert_eq!(c.small_image.expect("small image").1.chars().count(), 128);
     }
 
     #[test]
