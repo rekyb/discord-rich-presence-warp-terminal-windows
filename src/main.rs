@@ -83,12 +83,11 @@ fn main() -> anyhow::Result<()> {
     let daemon = thread::Builder::new()
         .name("presence".to_owned())
         .spawn(move || {
-            let notify = proxy.clone();
-            let result = daemon::run(opts, daemon_shared, move || {
-                let _ = notify.send_event(tray::UserEvent::SettingsChanged);
-            });
-            let _ = proxy.send_event(tray::UserEvent::DaemonExited);
-            result
+            // Dropped on return or unwind, so the tray always learns the loop ended.
+            let _exit_notice = tray::DaemonExitNotice(proxy.clone());
+            daemon::run(opts, daemon_shared, move || {
+                let _ = proxy.send_event(tray::UserEvent::SettingsChanged);
+            })
         })
         .context("can't start the presence thread")?;
     tray::run(

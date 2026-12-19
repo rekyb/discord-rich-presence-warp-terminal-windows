@@ -1,7 +1,11 @@
 //! Thin safe wrappers over the Win32 calls this app needs.
 #![expect(unsafe_code, reason = "this module wraps Win32 FFI")]
 
-use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
+use anyhow::Context;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -9,6 +13,7 @@ use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
     STD_OUTPUT_HANDLE, SetStdHandle,
 };
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, w};
@@ -63,4 +68,38 @@ pub fn shell_open(path: &std::path::Path) -> bool {
     let result = unsafe { ShellExecuteW(None, w!("open"), &file, None, None, SW_SHOWNORMAL) };
     // ShellExecuteW reports success as a pseudo-handle greater than 32.
     result.0 as usize > 32
+}
+
+/// Holds a named mutex open; it exists system-wide for as long as this lives.
+#[derive(Debug)]
+pub struct NamedMutex(HANDLE);
+
+impl Drop for NamedMutex {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateMutexW, is owned only by this value
+        // and is closed exactly once here.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Creates the named mutex; returns `None` when it already exists or can't be opened.
+pub fn create_named_mutex(name: &str) -> anyhow::Result<Option<NamedMutex>> {
+    let wide = HSTRING::from(name);
+    // SAFETY: `wide` is a NUL-terminated wide string that outlives the call, and
+    // no security attributes are passed. GetLastError is read straight after,
+    // before any other API call can overwrite it.
+    let (handle, last) = unsafe {
+        let handle = CreateMutexW(None, false, &wide);
+        (handle, GetLastError())
+    };
+    match handle {
+        Ok(h) if last == ERROR_ALREADY_EXISTS => {
+            drop(NamedMutex(h));
+            Ok(None)
+        }
+        Ok(h) => Ok(Some(NamedMutex(h))),
+        // A copy started elevated owns a mutex this process may not open.
+        Err(_) if last == ERROR_ACCESS_DENIED => Ok(None),
+        Err(e) => Err(e).context("can't create the named mutex"),
+    }
 }

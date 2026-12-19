@@ -249,6 +249,18 @@ struct App {
     icon: Option<IconImage>,
     /// Created at `StartCause::Init`; the icon disappears when this is dropped.
     ui: Option<(TrayIcon, Items)>,
+    /// Why the tray couldn't be built, returned from `run`.
+    failed: Option<anyhow::Error>,
+}
+
+/// Tells the tray the presence thread ended, even when it ends by panicking.
+#[derive(Debug)]
+pub struct DaemonExitNotice(pub EventLoopProxy<UserEvent>);
+
+impl Drop for DaemonExitNotice {
+    fn drop(&mut self) {
+        let _ = self.0.send_event(UserEvent::DaemonExited);
+    }
 }
 
 /// Creates the event loop and a proxy the daemon thread can notify through.
@@ -271,9 +283,13 @@ pub fn run(event_loop: EventLoop<UserEvent>, tray: Tray) -> anyhow::Result<()> {
         daemon: Some(tray.daemon),
         icon: Some(tray.icon),
         ui: None,
+        failed: None,
     };
     let result = event_loop.run_app(&mut app);
     app.shutdown();
+    if let Some(e) = app.failed.take() {
+        return Err(e.context("can't create the tray icon"));
+    }
     result?;
     Ok(())
 }
@@ -288,7 +304,10 @@ impl App {
 
     fn build_ui(&mut self) -> anyhow::Result<()> {
         let settings = self.settings();
-        let image = self.icon.take().expect("icon is taken once, at Init");
+        let image = self
+            .icon
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("tray icon image already used"))?;
         let icon = Icon::from_rgba(image.rgba, image.width, image.height)?;
         let items = Items::new(&settings);
         let tray = TrayIconBuilder::new()
@@ -369,6 +388,7 @@ impl ApplicationHandler<UserEvent> for App {
             && let Err(e) = self.build_ui()
         {
             log::info!("[!] Can't create the tray icon: {e:#}");
+            self.failed = Some(e);
             self.shutdown();
             event_loop.exit();
         }
