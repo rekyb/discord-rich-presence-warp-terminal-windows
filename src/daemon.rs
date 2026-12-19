@@ -3,7 +3,7 @@
 use std::{
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -74,10 +74,11 @@ pub fn next_action(
         return Action::Connect;
     }
     if !scan.warp_up || !enabled {
-        return if *last == Last::Cleared {
-            Action::Wait
-        } else {
+        // Clear only what this connection actually showed.
+        return if matches!(last, Last::Sent(_)) {
             Action::Clear
+        } else {
+            Action::Wait
         };
     }
     match card {
@@ -130,6 +131,142 @@ fn to_activity(card: &Card) -> Activity<'_> {
     activity
 }
 
+/// The Discord connection, abstracted so the tick logic can be tested.
+trait Rpc {
+    fn connect(&mut self) -> Result<(), String>;
+    fn send(&mut self, card: &Card) -> Result<(), String>;
+    fn clear(&mut self) -> Result<(), String>;
+    fn close(&mut self);
+}
+
+/// The real Discord IPC client.
+struct Ipc(DiscordIpcClient);
+
+impl Rpc for Ipc {
+    fn connect(&mut self) -> Result<(), String> {
+        self.0.connect().map_err(|e| e.to_string())
+    }
+    fn send(&mut self, card: &Card) -> Result<(), String> {
+        self.0
+            .set_activity(to_activity(card))
+            .map_err(|e| e.to_string())
+    }
+    fn clear(&mut self) -> Result<(), String> {
+        self.0.clear_activity().map_err(|e| e.to_string())
+    }
+    fn close(&mut self) {
+        let _ = self.0.close();
+    }
+}
+
+/// Connection state plus what was last shown; drives one tick's Discord I/O.
+struct Link<R: Rpc> {
+    make: Box<dyn Fn() -> R>,
+    client: Option<R>,
+    last: Last,
+    last_connect_error: Option<String>,
+}
+
+impl<R: Rpc> Link<R> {
+    fn new(make: Box<dyn Fn() -> R>) -> Self {
+        Self {
+            make,
+            client: None,
+            last: Last::Nothing,
+            last_connect_error: None,
+        }
+    }
+
+    fn drop_client(&mut self) {
+        if let Some(mut c) = self.client.take() {
+            c.close();
+        }
+        self.last = Last::Nothing;
+    }
+
+    fn fail(&mut self, e: &str) {
+        log::info!("[!] Error: {e}");
+        self.drop_client();
+    }
+
+    fn connect(&mut self) {
+        let mut client = (self.make)();
+        match client.connect() {
+            Ok(()) => {
+                log::info!("[+] Connected to Discord RPC");
+                self.last_connect_error = None;
+                self.client = Some(client);
+            }
+            Err(msg) => {
+                if self.last_connect_error.as_deref() != Some(msg.as_str()) {
+                    log::info!("[!] Connect failed: {msg}");
+                    self.last_connect_error = Some(msg);
+                }
+            }
+        }
+    }
+
+    /// Runs one tick's actions; a fresh connection sends its card in the same tick.
+    fn sync(&mut self, scan: &Scan, enabled: bool, build: &mut dyn FnMut() -> Card) {
+        loop {
+            let connected = self.client.is_some();
+            let card = (scan.discord_up && scan.warp_up && enabled && connected).then(&mut *build);
+            match next_action(scan, enabled, card.as_ref(), connected, &self.last) {
+                Action::Connect => {
+                    self.connect();
+                    if self.client.is_none() {
+                        return;
+                    }
+                }
+                Action::Wait => return,
+                Action::Disconnect => {
+                    log::info!("[!] Discord closed, disconnecting RPC");
+                    self.drop_client();
+                    return;
+                }
+                Action::Send(card) => {
+                    let Some(client) = self.client.as_mut() else {
+                        return;
+                    };
+                    match client.send(&card) {
+                        Ok(()) => {
+                            log::info!("[*] Updated: {} | {}", card.details, card.state);
+                            self.last = Last::Sent(card);
+                        }
+                        Err(e) => self.fail(&e),
+                    }
+                    return;
+                }
+                Action::Clear => {
+                    let Some(client) = self.client.as_mut() else {
+                        return;
+                    };
+                    match client.clear() {
+                        Ok(()) => {
+                            let why = if enabled {
+                                "Warp not running"
+                            } else {
+                                "paused"
+                            };
+                            log::info!("[*] Cleared presence ({why})");
+                            self.last = Last::Cleared;
+                        }
+                        Err(e) => self.fail(&e),
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let (Some(client), Last::Sent(_)) = (self.client.as_mut(), &self.last) {
+            let _ = client.clear();
+        }
+        self.drop_client();
+    }
+}
+
 /// Everything the loop carries between ticks.
 struct Daemon {
     opts: RunOptions,
@@ -141,9 +278,7 @@ struct Daemon {
     warp_names: std::collections::HashSet<String>,
     home: String,
     hidden: (Vec<String>, PathMatcher),
-    client: Option<DiscordIpcClient>,
-    last: Last,
-    last_connect_error: Option<String>,
+    scan_failed: bool,
 }
 
 impl Daemon {
@@ -158,21 +293,23 @@ impl Daemon {
             warp_names: procs::warp_names_from_env(),
             home: std::env::var("USERPROFILE").unwrap_or_default(),
             hidden: (Vec::new(), PathMatcher::new(&[])),
-            client: None,
-            last: Last::Nothing,
-            last_connect_error: None,
+            scan_failed: false,
         }
     }
 
     /// Picks up settings-file edits, publishes them to the tray, and returns a copy.
     fn refresh_settings(&mut self, notify: &impl Fn()) -> Settings {
         let changed = self.settings_store.load_if_changed();
-        let mut guard = self.shared.lock().expect("settings lock poisoned");
+        let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(s) = changed {
             *guard = s;
             drop(guard);
             notify();
-            return self.shared.lock().expect("settings lock poisoned").clone();
+            return self
+                .shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
         }
         guard.clone()
     }
@@ -208,81 +345,16 @@ impl Daemon {
         build_card(&input, settings, &mut self.timer, unix_now())
     }
 
-    fn drop_client(&mut self) {
-        if let Some(mut c) = self.client.take() {
-            let _ = c.close();
-        }
-        self.last = Last::Nothing;
-    }
-
-    fn connect(&mut self) {
-        let mut client = DiscordIpcClient::new(&self.opts.client_id);
-        match client.connect() {
-            Ok(()) => {
-                log::info!("[+] Connected to Discord RPC");
-                self.last_connect_error = None;
-                self.client = Some(client);
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                if self.last_connect_error.as_deref() != Some(msg.as_str()) {
-                    log::info!("[!] Connect failed: {msg}");
-                    self.last_connect_error = Some(msg);
-                }
-            }
-        }
-    }
-
-    fn apply(&mut self, action: Action, enabled: bool) {
-        match action {
-            Action::Wait => {}
-            Action::Connect => self.connect(),
-            Action::Disconnect => {
-                log::info!("[!] Discord closed, disconnecting RPC");
-                self.drop_client();
-            }
-            Action::Send(card) => {
-                let Some(client) = self.client.as_mut() else {
-                    return;
-                };
-                match client.set_activity(to_activity(&card)) {
-                    Ok(()) => {
-                        log::info!("[*] Updated: {} | {}", card.details, card.state);
-                        self.last = Last::Sent(card);
-                    }
-                    Err(e) => self.fail(&e),
-                }
-            }
-            Action::Clear => {
-                let Some(client) = self.client.as_mut() else {
-                    return;
-                };
-                match client.clear_activity() {
-                    Ok(()) => {
-                        let why = if enabled {
-                            "Warp not running"
-                        } else {
-                            "paused"
-                        };
-                        log::info!("[*] Cleared presence ({why})");
-                        self.last = Last::Cleared;
-                    }
-                    Err(e) => self.fail(&e),
-                }
-            }
-        }
-    }
-
-    fn fail(&mut self, e: &impl std::fmt::Display) {
-        log::info!("[!] Error: {e}");
-        self.drop_client();
-    }
-
-    fn tick(&mut self, notify: &impl Fn()) {
+    fn tick(&mut self, link: &mut Link<Ipc>, notify: &impl Fn()) {
         let settings = self.refresh_settings(notify);
         let Some(scan) = procs::scan(&self.warp_names) else {
+            if !self.scan_failed {
+                log::info!("[!] Process scan failed, will retry");
+                self.scan_failed = true;
+            }
             return;
         };
+        self.scan_failed = false;
 
         if self.opts.dry_run {
             let card = scan.warp_up.then(|| self.build(&scan, &settings));
@@ -294,25 +366,10 @@ impl Daemon {
             return;
         }
 
-        // Only build when it can be sent; building advances the elapsed timer.
-        let card = (scan.discord_up && scan.warp_up && settings.enabled && self.client.is_some())
-            .then(|| self.build(&scan, &settings));
-        let action = next_action(
-            &scan,
-            settings.enabled,
-            card.as_ref(),
-            self.client.is_some(),
-            &self.last,
-        );
-        self.apply(action, settings.enabled);
-    }
-
-    /// Clears the card on the way out so Quit does not leave a stale presence.
-    fn shutdown(&mut self) {
-        if let (Some(client), Last::Sent(_)) = (self.client.as_mut(), &self.last) {
-            let _ = client.clear_activity();
-        }
-        self.drop_client();
+        // Built lazily: building advances the elapsed timer.
+        link.sync(&scan, settings.enabled, &mut || {
+            self.build(&scan, &settings)
+        });
     }
 }
 
@@ -331,17 +388,19 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let once = opts.once;
     let stop = Arc::clone(&opts.stop);
+    let client_id = opts.client_id.clone();
+    let mut link = Link::new(Box::new(move || Ipc(DiscordIpcClient::new(&client_id))));
     let mut daemon = Daemon::new(opts, shared);
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        daemon.tick(&notify);
+        daemon.tick(&mut link, &notify);
         if once || sleep_or_stop(&stop) {
             break;
         }
     }
-    daemon.shutdown();
+    link.shutdown();
     Ok(())
 }
 
@@ -413,5 +472,69 @@ mod tests {
             next_action(&gone, true, None, false, &Last::Nothing),
             Action::Wait
         );
+    }
+
+    #[derive(Default)]
+    struct Calls(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+
+    struct Fake(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+
+    impl Rpc for Fake {
+        fn connect(&mut self) -> Result<(), String> {
+            self.0.borrow_mut().push("connect".to_owned());
+            Ok(())
+        }
+        fn send(&mut self, card: &Card) -> Result<(), String> {
+            self.0.borrow_mut().push(format!("send {}", card.state));
+            Ok(())
+        }
+        fn clear(&mut self) -> Result<(), String> {
+            self.0.borrow_mut().push("clear".to_owned());
+            Ok(())
+        }
+        fn close(&mut self) {
+            self.0.borrow_mut().push("close".to_owned());
+        }
+    }
+
+    fn link() -> (Link<Fake>, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+        let calls = Calls::default().0;
+        let shared = std::rc::Rc::clone(&calls);
+        (
+            Link::new(Box::new(move || Fake(std::rc::Rc::clone(&shared)))),
+            calls,
+        )
+    }
+
+    #[test]
+    fn connect_and_send_in_one_tick() {
+        let (mut link, calls) = link();
+        link.sync(&up(), true, &mut || card("a"));
+        assert_eq!(*calls.borrow(), ["connect", "send a"]);
+    }
+
+    #[test]
+    fn warp_back_after_clear_sends_again() {
+        let (mut link, calls) = link();
+        link.sync(&up(), true, &mut || card("a"));
+        let warp_down = Scan {
+            warp_up: false,
+            ..up()
+        };
+        link.sync(&warp_down, true, &mut || card("a"));
+        link.sync(&warp_down, true, &mut || card("a"));
+        link.sync(&up(), true, &mut || card("a"));
+        assert_eq!(*calls.borrow(), ["connect", "send a", "clear", "send a"]);
+    }
+
+    #[test]
+    fn fresh_connection_with_warp_down_clears_nothing() {
+        let (mut link, calls) = link();
+        let warp_down = Scan {
+            warp_up: false,
+            ..up()
+        };
+        link.sync(&warp_down, true, &mut || card("a"));
+        assert_eq!(*calls.borrow(), ["connect"]);
     }
 }

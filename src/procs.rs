@@ -65,16 +65,18 @@ pub fn classify(procs: &[(u32, u32, String)], warp_names: &HashSet<String>) -> S
         .filter(|(_, _, n)| warp_names.contains(n))
         .map(|(pid, _, _)| *pid)
         .collect();
+    // Highest pid = most recently started, so the pick does not depend on list order.
     let shell = lowered
         .iter()
         .filter(|(_, ppid, _)| warp_pids.contains(ppid))
-        .find_map(|(_, _, n)| {
+        .filter_map(|(pid, _, n)| {
             SHELLS
                 .iter()
                 .find(|(exe, _)| exe == n)
-                .map(|(_, label)| (*label).to_owned())
+                .map(|(_, label)| (*pid, *label))
         })
-        .unwrap_or_default();
+        .max_by_key(|(pid, _)| *pid)
+        .map_or_default(|(_, label)| label.to_owned());
     Scan {
         discord_up,
         warp_up: !warp_pids.is_empty(),
@@ -150,6 +152,18 @@ mod tests {
                 shell: "powershell".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn newest_shell_wins_regardless_of_order() {
+        let a = [
+            proc(1, 0, "warp.exe"),
+            proc(5, 1, "cmd.exe"),
+            proc(9, 1, "pwsh.exe"),
+        ];
+        let b = [a[2].clone(), a[1].clone(), a[0].clone()];
+        assert_eq!(classify(&a, &warp()).shell, "pwsh");
+        assert_eq!(classify(&b, &warp()).shell, "pwsh");
     }
 
     #[test]
