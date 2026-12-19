@@ -6,6 +6,11 @@ mod git;
 mod logging;
 #[expect(dead_code, reason = "settings_file is used by the settings task")]
 mod paths;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the daemon and tray tasks")
+)]
+mod settings;
 #[cfg_attr(not(test), expect(dead_code, reason = "used by the daemon task"))]
 mod status;
 mod win;
